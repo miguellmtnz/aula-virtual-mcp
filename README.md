@@ -1,0 +1,85 @@
+# aula-virtual-mcp
+
+Servidor MCP remoto (Cloudflare Workers) que da a Claude acceso al Aula Virtual de la UPCT (Moodle) de **un único usuario**, mediante la API REST oficial del servicio `moodle_mobile_app`.
+
+> **Proyecto personal y no oficial.** No está afiliado, respaldado ni revisado por la Universidad Politécnica de Cartagena. Úsalo bajo tu responsabilidad y revisa antes la normativa de tu universidad: en la UPCT, el *Reglamento de uso del Aula Virtual* y la *Normativa de seguridad y uso de los recursos informáticos* (art. 10, servicios en la nube y datos de terceros). No redistribuyas material docente ni datos de otros usuarios obtenidos con esta herramienta.
+
+Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `MOODLE_URL`.
+
+## Herramientas
+
+| Herramienta | Tipo | Descripción |
+|---|---|---|
+| `listar_asignaturas` | lectura | Cursos en los que estoy matriculado |
+| `temario` | lectura | Secciones, actividades y archivos de un curso |
+| `leer_recurso` | lectura | Texto de un archivo del aula (PDF, texto, HTML); solo `pluginfile.php` del propio Moodle, máx. 25 MiB |
+| `leer_pagina` | lectura | Contenido de una actividad de tipo página |
+| `avisos` | lectura | Últimos mensajes de foros |
+| `tareas_pendientes` | lectura | Eventos con fecha del calendario |
+| `estado_tarea` | lectura | Enunciado, fechas y estado de mi entrega |
+| `preparar_entrega` | escritura (borrador) | Sube archivos al área de borradores y guarda **una** entrega pendiente (15 min). No entrega nada |
+| `confirmar_entrega` | escritura | Entrega lo preparado. Exige un código TOTP de 6 dígitos |
+
+## Seguridad
+
+- **Acceso:** OAuth 2.1 (`@cloudflare/workers-oauth-provider`) con login de GitHub. Solo se acepta `ALLOWED_GITHUB_LOGIN`, comprobado en el callback y de nuevo en el servidor MCP.
+- **Confirmación de entregas:** TOTP (RFC 6238) verificado en un Durable Object de instancia única (`Confirmaciones`). Verificación, anti-repetición, bloqueo (5 fallos → 15 min) y cambio de estado son atómicos (`blockConcurrencyWhile`). Solo puede haber una entrega preparada a la vez, de modo que un código solo puede aplicarse a la última preparación mostrada al usuario.
+- **Fallos parciales:** si Moodle rechaza el guardado, la entrega se libera para reintentar con otro código. Si el resultado es desconocido, queda `incierta` y no se reintenta a ciegas. Tras guardar, cualquier error posterior se informa sin ocultar que ya se guardó.
+- **Declaración de entrega:** si la tarea la exige, `preparar_entrega` la devuelve y requiere `acepto_declaracion=true` explícito.
+- **Secretos:** se guardan como secretos del Worker (`wrangler secret put` o `--secrets-file`), nunca en el repositorio.
+
+## Privacidad
+
+`REDACTAR_NOMBRES` vale `"1"` por defecto: `avisos` devuelve `"autor": "(oculto)"` en lugar del nombre de quien escribe. Limitación: si un mensaje menciona a alguien en su texto, ese nombre sigue apareciendo.
+
+## Tratamiento de datos y proveedores
+
+Al usarlo, el contenido del aula pasa por terceros. Valóralo antes de desplegar:
+
+| Proveedor | Qué recibe | Dónde |
+|---|---|---|
+| Cloudflare (Workers, KV, Durable Objects) | Token de Moodle (secreto cifrado), sesiones OAuth, entregas preparadas (hasta 15 min), y en tránsito todo lo que devuelven las herramientas | Infraestructura de Cloudflare |
+| El cliente MCP (p. ej. Anthropic, si usas Claude) | Respuestas de las herramientas: temario, texto de documentos, avisos, tareas | Según la política del cliente; revisa sus ajustes de privacidad y de uso de datos para entrenamiento |
+| GitHub | Login OAuth (`read:user`) | GitHub |
+
+- El servidor no guarda copia del material del aula: lo descarga, extrae el texto y lo devuelve en la misma petición.
+- La observabilidad de Workers y la subida de source maps están **desactivadas** por defecto. Los logs no incluyen tokens, cuerpos OAuth ni nombres de usuario.
+- Los avisos y foros pueden contener datos personales de terceros (profesorado y estudiantes). `REDACTAR_NOMBRES=1` oculta los autores, pero no los nombres que aparezcan dentro del texto.
+- La normativa de tu universidad puede restringir el tratamiento de esos datos en servicios en la nube no institucionales. En la UPCT, ver el art. 10 de la *Normativa de seguridad y uso de los recursos informáticos*.
+
+## Puesta en marcha
+
+1. **Token de Moodle.** Con sesión iniciada en el aula, abre en el navegador (con las herramientas de red abiertas y el registro persistente activado):
+   `https://<tu-moodle>/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=<número-aleatorio>&urlscheme=moodlemobile`
+   La última redirección lleva `Location: moodlemobile://token=<base64>`. El base64 decodifica a `md5(wwwroot+passport):::token`; el segundo campo es `MOODLE_TOKEN`.
+2. **Dependencias y tipos:** `npm install` y `npm run cf-typegen` (genera `worker-configuration.d.ts`, que no se versiona).
+3. **KV:** `npx wrangler kv namespace create OAUTH_KV` y pon el `id` en `wrangler.jsonc`.
+4. **OAuth App de GitHub** con callback `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/callback`.
+5. **Configura** `MCP_RESOURCE` y `ALLOWED_GITHUB_LOGIN` en `wrangler.jsonc`.
+6. **Clave TOTP** (base32, 160 bits), que también añades a tu app de autenticación:
+   `python3 -c 'import base64,secrets;print(base64.b32encode(secrets.token_bytes(20)).decode())'`
+7. **Secretos** (`wrangler secret put` o `wrangler deploy --secrets-file`): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY` (64 hex aleatorios), `MOODLE_TOKEN`, `TOTP_SECRET`.
+8. **Despliega** y añade `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/mcp` como conector personalizado en claude.ai.
+
+Si te roban el token, revócalo en el aula: Perfil → Preferencias → Claves de seguridad.
+
+## Configuración
+
+Variables (`wrangler.jsonc`): `MCP_RESOURCE`, `MOODLE_URL`, `ALLOWED_GITHUB_LOGIN`, `REDACTAR_NOMBRES`.
+Secretos (ver `.dev.vars.example`): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY`, `MOODLE_TOKEN`, `TOTP_SECRET`.
+Bindings: KV `OAUTH_KV` (estado OAuth) y Durable Object `CONFIRMACIONES`.
+
+## Despliegue
+
+```
+npx wrangler login
+npm run type-check
+npx wrangler deploy
+npx wrangler logout
+```
+
+Renovar el token de Moodle: `npx wrangler secret put MOODLE_TOKEN`.
+
+## Licencia
+
+MIT (ver `LICENSE`). Deriva de una plantilla MIT de Cloudflare: ver `THIRD_PARTY_NOTICES.md`.

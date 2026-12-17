@@ -1,0 +1,5 @@
+GITHUB_CLIENT_ID=<client id de la OAuth App de GitHub>
+GITHUB_CLIENT_SECRET=<client secret de la OAuth App de GitHub>
+COOKIE_ENCRYPTION_KEY=<64 caracteres hex aleatorios>
+MOODLE_TOKEN=<token del servicio moodle_mobile_app>
+TOTP_SECRET=<clave TOTP en base32>
