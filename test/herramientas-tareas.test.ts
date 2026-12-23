@@ -4,6 +4,7 @@ import { strToU8, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_ZIP_BYTES } from "../src/formatos";
 import estadoCalificado from "./fixtures/estado-calificado.json";
+import { cabecera, generarPdf, textoCorrecto } from "./fixtures/pdf";
 import tareas from "./fixtures/tareas.json";
 
 const { capturarServidor } = vi.hoisted(() => ({ capturarServidor: vi.fn<(_: () => McpServer) => void>() }));
@@ -160,6 +161,45 @@ describe("leer_recurso", () => {
 			return new Response(new Uint8Array(bytes), { headers: { "content-type": mime } });
 		});
 	}
+
+	it("devuelve texto de PDF por página y el enlace de navegador si hay texto ilegible", async () => {
+		adjunto(generarPdf("con mapa", "sin mapa", "mixta"), "application/pdf");
+		const fileurl = "https://aula.example/webservice/pluginfile.php/7/practica.pdf?download=1&token=dato-privado&wstoken=token-sintetico";
+		const { result } = await llamar("leer_recurso", { fileurl });
+		expect(result?.isError).not.toBe(true);
+		const [documento, enlace] = result!.content!;
+		expect(documento.text).toContain("--- Página 1/3 (texto extraído) ---\n" + textoCorrecto);
+		expect(documento.text).toContain(
+			"--- Página 2/3 (texto no extraíble) ---\n[página con texto no extraíble: la fuente no tiene mapa Unicode]",
+		);
+		expect(documento.text).toContain(
+			"--- Página 3/3 (texto extraído parcialmente) ---\n" + cabecera +
+				"\n[se omitieron 13 fragmentos con fuente sin mapa Unicode]",
+		);
+		expect(documento.text).not.toMatch(/[\x00-\x08\x0B\x0C\x0E-\x1F]/u);
+		expect(JSON.parse(enlace.text)).toEqual({ url_navegador: "https://aula.example/pluginfile.php/7/practica.pdf?download=1" });
+
+		const offset = documento.text.indexOf("--- Página 2");
+		const continuacion = await llamar("leer_recurso", { fileurl, offset });
+		expect(continuacion.result?.content).toEqual([
+			{ type: "text", text: documento.text.slice(offset) },
+			enlace,
+		]);
+	});
+
+	it("incluye el enlace cuando el PDF solo tiene una página parcialmente extraída", async () => {
+		adjunto(generarPdf("mixta"), "application/pdf");
+		const { result } = await llamar("leer_recurso", {
+			fileurl: "https://aula.example/webservice/pluginfile.php/7/practica.pdf?token=dato-privado",
+		});
+		expect(result?.isError).not.toBe(true);
+		const [documento, enlace] = result!.content!;
+		expect(documento.text).toBe(
+			"--- Página 1/1 (texto extraído parcialmente) ---\n" + cabecera +
+				"\n[se omitieron 13 fragmentos con fuente sin mapa Unicode]",
+		);
+		expect(JSON.parse(enlace.text)).toEqual({ url_navegador: "https://aula.example/pluginfile.php/7/practica.pdf" });
+	});
 
 	it("responde con los metadatos de un .pkt aleatorio y una URL sin credenciales", async () => {
 		const bytes = randomBytes(256);

@@ -2,12 +2,12 @@ import { env } from "cloudflare:workers";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler, getMcpAuthContext } from "agents/mcp/server";
-import { extractText, getDocumentProxy } from "unpdf";
 import { z } from "zod";
 import { detectarFormato, extraerOffice, FormatoError } from "./formatos";
 import { GitHubHandler } from "./github-handler";
 import type { Pendiente } from "./confirmaciones";
 import { fecha, htmlToText, Moodle, MoodleError, MoodleRechazo } from "./moodle";
+import { extraerPdf } from "./pdf";
 import {
 	resolverTarea,
 	transformarCalificaciones,
@@ -133,11 +133,10 @@ function createServer() {
 			}
 			const formato = detectarFormato(bytes, mime, nombre);
 			if (formato.tipo === "pdf") {
-				const pdf = await getDocumentProxy(bytes);
-				const { totalPages, text } = await extractText(pdf, { mergePages: false });
-				if (!text.join("").trim()) return texto(`[PDF de ${totalPages} páginas sin texto extraíble: probablemente escaneado]`);
-				const t = text.map((p, i) => `--- Página ${i + 1}/${totalPages} ---\n${p.trim() || "[página sin texto]"}`).join("\n\n");
-				return paginar(t, offset);
+				const pdf = await extraerPdf(bytes);
+				const resultado = paginar(pdf.texto, offset);
+				if (pdf.tienePaginasIlegibles) resultado.content.push(...json({ url_navegador: urlNavegador }).content);
+				return resultado;
 			}
 			if (formato.tipo === "texto") {
 				return paginar(formato.mime === "text/html" ? htmlToText(formato.texto) : formato.texto, offset);
