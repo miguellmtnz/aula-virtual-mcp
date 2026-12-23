@@ -15,8 +15,9 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 | `leer_recurso` | lectura | Texto de un archivo del aula (PDF, texto, HTML); solo `pluginfile.php` del propio Moodle, máx. 25 MiB |
 | `leer_pagina` | lectura | Contenido de una actividad de tipo página |
 | `avisos` | lectura | Últimos mensajes de foros |
-| `tareas_pendientes` | lectura | Eventos con fecha del calendario |
-| `estado_tarea` | lectura | Enunciado, fechas y estado de mi entrega |
+| `tareas_pendientes` | lectura | Eventos con fecha del calendario; en tareas devuelve `cmid` y `assignmentid` |
+| `estado_tarea` | lectura | Por `assignmentid` o `cmid`: enunciado y adjuntos, fechas, estado, nota, comentarios y archivos de corrección del profesor, y lo entregado. Cada archivo incluye `url_navegador` (sin token) |
+| `calificaciones` | lectura | Libro de calificaciones de una asignatura: nota, porcentaje, rango y comentario por elemento |
 | `preparar_entrega` | escritura (borrador) | Sube archivos al área de borradores y guarda **una** entrega pendiente (15 min). No entrega nada |
 | `confirmar_entrega` | escritura | Entrega lo preparado. Exige un código TOTP de 6 dígitos |
 
@@ -79,6 +80,13 @@ npx wrangler logout
 ```
 
 Renovar el token de Moodle: `npx wrangler secret put MOODLE_TOKEN`.
+
+## Tests
+
+```
+npm test          # Vitest, con fixtures sintéticos (sin red ni datos reales)
+npm run typecheck # genera los tipos de Wrangler y ejecuta tsc
+```
 
 ## Licencia
 

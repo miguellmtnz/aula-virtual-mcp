@@ -1,0 +1,24 @@
+{
+  "courses": [
+    { "id": 2, "assignments": [{ "id": 16, "cmid": 81, "name": "Otra asignatura" }] },
+    {
+      "id": 3,
+      "assignments": [
+        {
+          "id": 17,
+          "cmid": 81,
+          "name": "Práctica sintética",
+          "intro": "<p>Completa el ejercicio.</p>",
+          "introattachments": [
+            {
+              "filename": "ejemplo.txt",
+              "filesize": 24,
+              "mimetype": "text/plain",
+              "fileurl": "https://aula.example/webservice/pluginfile.php/1/mod_assign/introattachment/0/ejemplo.txt?token=ficticio"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

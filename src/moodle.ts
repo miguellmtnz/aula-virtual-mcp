@@ -128,8 +128,13 @@ export function htmlToText(html: string | undefined | null): string {
 		.replace(/&lt;/g, "<")
 		.replace(/&gt;/g, ">")
 		.replace(/&quot;/g, '"')
-		.replace(/&#0?39;/g, "'")
-		.replace(/[ \t]+/g, " ")
+		.replace(/&#(x[0-9a-f]+|[0-9]+);/gi, (entity, value: string) => {
+			const hex = value[0].toLowerCase() === "x";
+			const codePoint = Number.parseInt(hex ? value.slice(1) : value, hex ? 16 : 10);
+			if (codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return entity;
+			return String.fromCodePoint(codePoint);
+		})
+		.replace(/[ \t\u00a0]+/g, " ")
 		.replace(/\n\s*\n\s*\n+/g, "\n\n")
 		.trim();
 }

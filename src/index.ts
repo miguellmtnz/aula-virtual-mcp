@@ -7,6 +7,16 @@ import { z } from "zod";
 import { GitHubHandler } from "./github-handler";
 import type { Pendiente } from "./confirmaciones";
 import { fecha, htmlToText, Moodle, MoodleError, MoodleRechazo } from "./moodle";
+import {
+	resolverTarea,
+	transformarCalificaciones,
+	transformarEstado,
+	transformarEventos,
+	type CalificacionesMoodle,
+	type EstadoMoodle,
+	type EventoMoodle,
+	type TareasMoodle,
+} from "./tareas";
 import type { Props } from "./utils";
 
 const MAX_DESCARGA = 25 * 1024 * 1024;
@@ -181,25 +191,24 @@ function createServer() {
 	server.registerTool(
 		"tareas_pendientes",
 		{
-			description: "Tareas y eventos con fecha próximos (o recientes) de todas las asignaturas, según el calendario del aula.",
+			description:
+				"Tareas y eventos próximos o recientes de todas las asignaturas. Para las tareas (assign), devuelve cmid y, cuando se puede resolver, assignmentid. Usa courseid y uno de esos identificadores en estado_tarea.",
 			inputSchema: z.object({ dias_atras: z.number().int().min(0).max(60).default(0), limite: z.number().int().min(1).max(50).default(25) }),
 			annotations: ro,
 		},
 		seguro(async ({ dias_atras, limite }) => {
 			const desde = Math.floor(Date.now() / 1000) - dias_atras * 86400;
-			const r: any = await m.call("core_calendar_get_action_events_by_timesort", { timesortfrom: desde, limitnum: limite });
-			return json(
-				(r.events ?? []).map((e: any) => ({
-					nombre: e.name,
-					asignatura: e.course?.fullname,
-					courseid: e.course?.id,
-					tipo: e.modulename,
-					instancia: e.instance,
-					vence: fecha(e.timesort),
-					accion: e.action?.name,
-					url: e.url,
-				})),
+			const { events = [] } = await m.call<{ events?: EventoMoodle[] }>(
+				"core_calendar_get_action_events_by_timesort", { timesortfrom: desde, limitnum: limite },
 			);
+		const cursos = new Set(events.flatMap((evento) =>
+			evento.modulename === "assign" && evento.course ? [evento.course.id] : [],
+		));
+			const tareasPorCurso = new Map(await Promise.all(Array.from(cursos, async (courseid) => {
+				const tareas = await m.call<TareasMoodle>("mod_assign_get_assignments", { courseids: [courseid] });
+				return [courseid, tareas] as const;
+			})));
+			return json(transformarEventos(events, tareasPorCurso));
 		}),
 	);
 
@@ -207,33 +216,48 @@ function createServer() {
 		"estado_tarea",
 		{
 			description:
-				"Enunciado, fechas, tipos de entrega admitidos y estado de mi entrega de una tarea (assign). assignmentid = 'instancia' en temario o tareas_pendientes.",
-			inputSchema: z.object({ courseid: z.number().int(), assignmentid: z.number().int() }),
+				"Enunciado, fechas, estado y contenido de mi entrega, nota, comentarios y archivos de corrección de una tarea (assign). Pasa courseid y exactamente uno de assignmentid o cmid. En temario, assignmentid es el campo instancia de la tarea.",
+			inputSchema: z.object({
+				courseid: z.number().int(),
+				assignmentid: z.number().int().optional(),
+				cmid: z.number().int().optional(),
+			}).refine(({ assignmentid, cmid }) => (assignmentid === undefined) !== (cmid === undefined), {
+				message: "Indica exactamente uno de assignmentid o cmid",
+			}),
 			annotations: ro,
 		},
-		seguro(async ({ courseid, assignmentid }) => {
-			const r: any = await m.call("mod_assign_get_assignments", { courseids: [courseid] });
-			const a = (r.courses ?? []).flatMap((c: any) => c.assignments ?? []).find((x: any) => x.id === assignmentid);
-			if (!a) throw new MoodleError(`No hay tarea ${assignmentid} en el curso ${courseid}`);
-			const st: any = await m.call("mod_assign_get_submission_status", { assignid: assignmentid });
-			const sub = st.lastattempt?.submission;
-			const plugins = Object.fromEntries((a.configs ?? []).filter((c: any) => c.subtype === "assignsubmission").map((c: any) => [`${c.plugin}.${c.name}`, c.value]));
-			return json({
-				nombre: a.name,
-				enunciado: htmlToText(a.intro),
-				adjuntos_enunciado: (a.introattachments ?? []).map((f: any) => ({ nombre: f.filename, fileurl: f.fileurl })),
-				apertura: fecha(a.allowsubmissionsfromdate),
-				vence: fecha(a.duedate),
-				cierre: fecha(a.cutoffdate),
-				requiere_pulsar_enviar: !!a.submissiondrafts,
-				requiere_declaracion: !!a.requiresubmissionstatement,
-				config_entrega: plugins,
-				puede_editar: st.lastattempt?.canedit,
-				puede_enviar: st.lastattempt?.cansubmit,
-				estado: sub?.status ?? "sin entrega",
-				ultima_modificacion: fecha(sub?.timemodified),
-				calificacion: st.feedback?.gradefordisplay ?? null,
-			});
+		seguro(async ({ courseid, assignmentid, cmid }) => {
+			const respuesta = await m.call<TareasMoodle>("mod_assign_get_assignments", { courseids: [courseid] });
+			const tarea = resolverTarea(respuesta, courseid, { assignmentid, cmid });
+			const estado = await m.call<EstadoMoodle>("mod_assign_get_submission_status", { assignid: tarea.id });
+			const calificador = estado.feedback?.grade?.grader;
+			let nombreCalificador: string | undefined;
+			if (!redactar && calificador && calificador > 0) {
+				try {
+					const perfiles = await m.call<Array<{ id: number; fullname?: string }>>("core_user_get_course_user_profiles", {
+						userlist: [{ courseid, userid: calificador }],
+					});
+					nombreCalificador = perfiles.find((perfil) => perfil.id === calificador)?.fullname;
+				} catch (e) {
+					// Moodle puede restringir el acceso al perfil aunque permita leer la corrección.
+					if (!(e instanceof MoodleError)) throw e;
+				}
+			}
+			return json(transformarEstado(tarea, estado, redactar, nombreCalificador));
+		}),
+	);
+
+	server.registerTool(
+		"calificaciones",
+		{
+			description: "Mis calificaciones de una asignatura, con nota, porcentaje, rango y comentarios del profesor cuando estén disponibles.",
+			inputSchema: z.object({ courseid: z.number().int() }),
+			annotations: ro,
+		},
+		seguro(async ({ courseid }) => {
+			const userid = await miUserId(m);
+			const respuesta = await m.call<CalificacionesMoodle>("gradereport_user_get_grade_items", { courseid, userid });
+			return json(transformarCalificaciones(respuesta, userid));
 		}),
 	);
 

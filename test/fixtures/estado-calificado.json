@@ -1,0 +1,64 @@
+{
+  "lastattempt": {
+    "canedit": false,
+    "cansubmit": false,
+    "submission": {
+      "status": "submitted",
+      "timemodified": 1730000000,
+      "plugins": [
+        {
+          "type": "file",
+          "fileareas": [
+            {
+              "area": "submission_files",
+              "files": [
+                {
+                  "filename": "entrega.txt",
+                  "filesize": 25,
+                  "mimetype": "text/plain",
+                  "fileurl": "https://aula.example/webservice/pluginfile.php/1/assignsubmission_file/submission_files/3/entrega.txt?token=ficticio&forcedownload=1"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "onlinetext",
+          "editorfields": [
+            { "name": "onlinetext", "text": "<p>Síntesis:<br>caf&#xE9; &amp; té.</p>" }
+          ]
+        }
+      ]
+    }
+  },
+  "feedback": {
+    "grade": { "id": 41, "grader": 501 },
+    "gradefordisplay": "<span>85,00&nbsp;/&#160;100,00</span>",
+    "gradeddate": 1730126400,
+    "plugins": [
+      {
+        "type": "comments",
+        "editorfields": [
+          { "name": "comments", "text": "<p>Buen&nbsp;<strong>análisis</strong>.</p><p>Revisa el caf&#xE9;.</p>" }
+        ]
+      },
+      {
+        "type": "file",
+        "fileareas": [
+          {},
+          {
+            "area": "feedback_files",
+            "files": [
+              {
+                "filename": "correccion.pdf",
+                "filesize": 82,
+                "mimetype": "application/pdf",
+                "fileurl": "https://aula.example/webservice/pluginfile.php/1/assignfeedback_file/feedback_files/41/correccion.pdf?token=ficticio&%74oken=otro&WSTOKEN=reserva"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}
