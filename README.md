@@ -12,7 +12,7 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 |---|---|---|
 | `listar_asignaturas` | lectura | Cursos en los que estoy matriculado |
 | `temario` | lectura | Secciones, actividades y archivos de un curso |
-| `leer_recurso` | lectura | Texto de un archivo del aula (PDF, texto, HTML); solo `pluginfile.php` del propio Moodle, máx. 25 MiB |
+| `leer_recurso` | lectura | Texto de un archivo del aula: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), texto, HTML y código. Detecta el formato por la firma de bytes; los binarios (`.pkt`, vídeo, imágenes…) devuelven metadatos y `url_navegador`. Solo `pluginfile.php` del propio Moodle, máx. 25 MiB, con límites contra zip bombs y XML sin DTD |
 | `leer_pagina` | lectura | Contenido de una actividad de tipo página |
 | `avisos` | lectura | Últimos mensajes de foros |
 | `tareas_pendientes` | lectura | Eventos con fecha del calendario; en tareas devuelve `cmid` y `assignmentid` |

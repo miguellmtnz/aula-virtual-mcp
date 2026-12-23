@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler, getMcpAuthContext } from "agents/mcp/server";
 import { extractText, getDocumentProxy } from "unpdf";
 import { z } from "zod";
+import { detectarFormato, extraerOffice, FormatoError } from "./formatos";
 import { GitHubHandler } from "./github-handler";
 import type { Pendiente } from "./confirmaciones";
 import { fecha, htmlToText, Moodle, MoodleError, MoodleRechazo } from "./moodle";
@@ -50,7 +51,7 @@ function seguro<A>(fn: (a: A) => Promise<ReturnType<typeof texto>>) {
 		try {
 			return await fn(a);
 		} catch (e) {
-			if (e instanceof MoodleError) return { ...texto(`Error: ${e.message}`), isError: true };
+			if (e instanceof MoodleError || e instanceof FormatoError) return { ...texto(`Error: ${e.message}`), isError: true };
 			throw e;
 		}
 	};
@@ -117,25 +118,34 @@ function createServer() {
 		"leer_recurso",
 		{
 			description:
-				"Descarga un archivo del aula virtual (fileurl de temario) y devuelve su texto. Soporta PDF y texto plano/HTML/código. Para textos largos usa offset.",
+				"Descarga un archivo del aula virtual (fileurl de temario) y devuelve su texto. Soporta PDF, DOCX, PPTX, XLSX y texto plano/HTML/código. Para textos largos usa offset.",
 			inputSchema: z.object({ fileurl: z.string().url(), offset: z.number().int().min(0).default(0) }),
 			annotations: ro,
 		},
 		seguro(async ({ fileurl, offset }) => {
-			const { bytes, mime } = await m.download(fileurl, MAX_DESCARGA);
-			const nombre = decodeURIComponent(new URL(fileurl).pathname.split("/").pop() ?? "");
-			if (mime === "application/pdf" || nombre.toLowerCase().endsWith(".pdf")) {
+			const { bytes, mime, urlNavegador } = await m.download(fileurl, MAX_DESCARGA);
+			const segmento = new URL(urlNavegador).pathname.split("/").pop() ?? "";
+			let nombre = segmento;
+			try {
+				nombre = decodeURIComponent(segmento);
+			} catch {
+				// Conserva el nombre si el escape es inválido.
+			}
+			const formato = detectarFormato(bytes, mime, nombre);
+			if (formato.tipo === "pdf") {
 				const pdf = await getDocumentProxy(bytes);
 				const { totalPages, text } = await extractText(pdf, { mergePages: false });
 				if (!text.join("").trim()) return texto(`[PDF de ${totalPages} páginas sin texto extraíble: probablemente escaneado]`);
 				const t = text.map((p, i) => `--- Página ${i + 1}/${totalPages} ---\n${p.trim() || "[página sin texto]"}`).join("\n\n");
 				return paginar(t, offset);
 			}
-			if (mime.startsWith("text/") || /json|xml|javascript/.test(mime)) {
-				const t = new TextDecoder().decode(bytes);
-				return paginar(mime === "text/html" ? htmlToText(t) : t, offset);
+			if (formato.tipo === "texto") {
+				return paginar(formato.mime === "text/html" ? htmlToText(formato.texto) : formato.texto, offset);
 			}
-			return texto(`Formato no soportado para extracción de texto: ${mime || "desconocido"} (${bytes.byteLength} bytes).`);
+			if (formato.tipo === "binario") {
+				return json({ nombre, bytes: bytes.byteLength, mime: formato.mime, url_navegador: urlNavegador });
+			}
+			return paginar(extraerOffice(formato), offset);
 		}),
 	);
 

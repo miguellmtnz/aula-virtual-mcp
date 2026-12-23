@@ -1,5 +1,8 @@
 import { InMemoryTransport, type McpServer } from "@modelcontextprotocol/server";
+import { randomBytes } from "node:crypto";
+import { strToU8, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_ZIP_BYTES } from "../src/formatos";
 import estadoCalificado from "./fixtures/estado-calificado.json";
 import tareas from "./fixtures/tareas.json";
 
@@ -126,7 +129,7 @@ describe("herramientas MCP de tareas", () => {
 			if (permitido) {
 				return { usergrades: [{ userid: 42, gradeitems: [{
 					itemname: "Práctica", itemtype: "mod", itemmodule: "assign", iteminstance: 17, cmid: 81,
-					gradeformatted: "85,00", percentageformatted: "85,00&nbsp;%", rangeformatted: "0–100",
+						gradeformatted: "85,00", percentageformatted: "85,00&nbsp;%", rangeformatted: "0&ndash;100",
 					feedback: "<p>Buen análisis.</p>",
 				}] }] };
 			}
@@ -143,6 +146,78 @@ describe("herramientas MCP de tareas", () => {
 		expect(respuesta.result).toMatchObject({
 			isError: true,
 			content: [{ text: "Error: gradereport_user_get_grade_items: accessexception - Acceso denegado" }],
+		});
+	});
+});
+
+describe("leer_recurso", () => {
+	function adjunto(bytes: Uint8Array, mime: string) {
+		vi.stubGlobal("fetch", async (url: URL, init: RequestInit) => {
+			expect(url.origin).toBe("https://aula.example");
+			expect(url.pathname).toMatch(/^\/webservice\/pluginfile\.php\//);
+			expect(url.search).not.toContain("token");
+			expect(init.body).toEqual(new URLSearchParams({ token: "token-sintetico" }));
+			return new Response(new Uint8Array(bytes), { headers: { "content-type": mime } });
+		});
+	}
+
+	it("responde con los metadatos de un .pkt aleatorio y una URL sin credenciales", async () => {
+		const bytes = randomBytes(256);
+		bytes[0] = 0xff;
+		adjunto(bytes, "application/octet-stream");
+		const { result } = await llamar("leer_recurso", {
+			fileurl: "https://aula.example/webservice/pluginfile.php/7/topolog%C3%ADa.pkt?download=1&token=dato-privado&wstoken=token-sintetico",
+		});
+		expect(result?.isError).not.toBe(true);
+		expect(JSON.parse(result!.content![0].text)).toEqual({
+			nombre: "topología.pkt", bytes: 256, mime: "application/vnd.cisco.packettracer",
+			url_navegador: "https://aula.example/pluginfile.php/7/topolog%C3%ADa.pkt?download=1",
+		});
+	});
+
+	it("devuelve XML UTF-8 como texto y mantiene la paginación", async () => {
+		const xml = `<tema>${"café".repeat(15_000)}</tema>`;
+		adjunto(strToU8(xml), "application/xml");
+		const fileurl = "https://aula.example/pluginfile.php/7/tema.xml";
+		const primera = await llamar("leer_recurso", { fileurl });
+		expect(primera.result?.content?.[0].text).toBe(xml.slice(0, 60_000) + "\n\n[… 13 caracteres más. Llama de nuevo con offset=60000]");
+		const segunda = await llamar("leer_recurso", { fileurl, offset: 60_000 });
+		expect(segunda.result?.content?.[0].text).toBe(xml.slice(60_000));
+	});
+
+	it("devuelve metadatos y un enlace de navegador para un ZIP genérico truncado", async () => {
+		const zip = zipSync({ "texto.txt": strToU8("Contenido del ZIP") });
+		const bytes = zip.subarray(0, zip.length - 1);
+		adjunto(bytes, "application/zip");
+		const { result } = await llamar("leer_recurso", {
+			fileurl: "https://aula.example/webservice/pluginfile.php/7/datos.zip?token=dato-privado",
+		});
+		expect(result?.isError).not.toBe(true);
+		expect(JSON.parse(result!.content![0].text)).toEqual({
+			nombre: "datos.zip", bytes: bytes.byteLength, mime: "application/zip",
+			url_navegador: "https://aula.example/pluginfile.php/7/datos.zip",
+		});
+	});
+
+	it("devuelve los párrafos del DOCX por la herramienta MCP", async () => {
+		adjunto(zipSync({
+			"word/document.xml": strToU8('<w:document xmlns:w="urn:word"><w:body>' +
+				"<w:p><w:r><w:t>Primera parte</w:t></w:r></w:p>" +
+				"<w:p><w:r><w:t>Segunda parte</w:t></w:r></w:p></w:body></w:document>"),
+		}), "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+		const { result } = await llamar("leer_recurso", { fileurl: "https://aula.example/pluginfile.php/7/práctica.docx" });
+		expect(result?.isError).not.toBe(true);
+		expect(result?.content?.[0].text).toBe("Primera parte\nSegunda parte");
+	});
+
+	it("devuelve solo un error de herramienta cuando se supera el límite ZIP", async () => {
+		adjunto(zipSync({
+			"word/document.xml": strToU8("<w:p><w:t>Contenido parcial</w:t></w:p>"),
+			"grande.bin": new Uint8Array(MAX_ZIP_BYTES),
+		}), "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+		const { result } = await llamar("leer_recurso", { fileurl: "https://aula.example/pluginfile.php/7/grande.docx" });
+		expect(result).toMatchObject({
+			isError: true, content: [{ text: "Error: El ZIP supera el límite de 50 MiB descomprimidos." }],
 		});
 	});
 });

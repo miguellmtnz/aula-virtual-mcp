@@ -59,9 +59,14 @@ export class Moodle {
 		return u;
 	}
 
-	async download(raw: string, maxBytes: number): Promise<{ bytes: Uint8Array; mime: string }> {
+	async download(raw: string, maxBytes: number): Promise<{ bytes: Uint8Array; mime: string; urlNavegador: string }> {
 		const u = this.assertFileUrl(raw);
-		u.searchParams.delete("token");
+		u.username = "";
+		u.password = "";
+		u.hash = "";
+		for (const [clave, valor] of Array.from(u.searchParams)) {
+			if (/^(?:ws)?token$/i.test(clave) || (this.token && valor.includes(this.token))) u.searchParams.delete(clave);
+		}
 		const resp = await fetch(u, {
 			method: "POST",
 			body: new URLSearchParams({ token: this.token }),
@@ -91,7 +96,9 @@ export class Moodle {
 			bytes.set(t, off);
 			off += t.byteLength;
 		}
-		return { bytes, mime: (resp.headers.get("content-type") ?? "").split(";")[0].trim() };
+		const navegador = new URL(u);
+		navegador.pathname = navegador.pathname.slice("/webservice".length);
+		return { bytes, mime: (resp.headers.get("content-type") ?? "").split(";")[0].trim(), urlNavegador: navegador.href };
 	}
 
 	// Sube archivos al área de borradores del usuario. Devuelve el itemid del borrador.
@@ -115,6 +122,22 @@ export class Moodle {
 	}
 }
 
+// Los nombres de Latin-1 siguen el orden de los puntos de código U+00A0 a U+00FF.
+const nombresLatin1 = (
+	"nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr " +
+	"deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest " +
+	"Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml " +
+	"ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig " +
+	"agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml " +
+	"eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml"
+).split(" ");
+const entidadesHtml = new Map<string, string>([
+	...nombresLatin1.map((nombre, i): [string, string] => [nombre, String.fromCodePoint(0xa0 + i)]),
+	["amp", "&"], ["lt", "<"], ["gt", ">"], ["quot", '"'], ["apos", "'"], ["euro", "€"],
+	["ndash", "–"], ["mdash", "—"], ["hellip", "…"], ["lsquo", "‘"], ["rsquo", "’"],
+	["ldquo", "“"], ["rdquo", "”"], ["bull", "•"],
+]);
+
 export function htmlToText(html: string | undefined | null): string {
 	if (!html) return "";
 	return html
@@ -123,14 +146,10 @@ export function htmlToText(html: string | undefined | null): string {
 		.replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
 		.replace(/<li[^>]*>/gi, "- ")
 		.replace(/<[^>]+>/g, "")
-		.replace(/&nbsp;/g, " ")
-		.replace(/&amp;/g, "&")
-		.replace(/&lt;/g, "<")
-		.replace(/&gt;/g, ">")
-		.replace(/&quot;/g, '"')
-		.replace(/&#(x[0-9a-f]+|[0-9]+);/gi, (entity, value: string) => {
-			const hex = value[0].toLowerCase() === "x";
-			const codePoint = Number.parseInt(hex ? value.slice(1) : value, hex ? 16 : 10);
+		.replace(/&(#(?:x[0-9a-f]+|[0-9]+)|[a-z][a-z0-9]*);/gi, (entity, value: string) => {
+			if (!value.startsWith("#")) return entidadesHtml.get(value) ?? entity;
+			const hex = value[1].toLowerCase() === "x";
+			const codePoint = Number.parseInt(value.slice(hex ? 2 : 1), hex ? 16 : 10);
 			if (codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return entity;
 			return String.fromCodePoint(codePoint);
 		})
