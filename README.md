@@ -18,6 +18,9 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 | `tareas_pendientes` | lectura | Eventos con fecha del calendario; en tareas devuelve `cmid` y `assignmentid` |
 | `estado_tarea` | lectura | Por `assignmentid` o `cmid`: enunciado y adjuntos, fechas, estado, nota, comentarios y archivos de corrección del profesor, y lo entregado. Cada archivo incluye `url_navegador` (sin token) |
 | `calificaciones` | lectura | Libro de calificaciones de una asignatura: nota, porcentaje, rango y comentario por elemento |
+| `cuestionarios` | lectura | Cuestionarios de una asignatura: fechas, intentos permitidos, nota máxima y mi mejor nota |
+| `intentos_cuestionario` | lectura | Mis intentos de un cuestionario con estado, fechas y puntuación |
+| `revisar_intento` | lectura | Revisión de un intento **terminado** (`attemptid` + `quizid`): por pregunta, estado, puntuación, texto con mis respuestas marcadas, respuesta correcta, retroalimentación y comentario, según lo que permitan las opciones de revisión del cuestionario. Nunca lee intentos abiertos ni inicia, guarda o envía intentos |
 | `preparar_entrega` | escritura (borrador) | Sube archivos al área de borradores y guarda **una** entrega pendiente (15 min). No entrega nada |
 | `confirmar_entrega` | escritura | Entrega lo preparado. Exige un código TOTP de 6 dígitos |
 

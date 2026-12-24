@@ -547,3 +547,74 @@ describe("entregas MCP", () => {
 		expect(await confirmaciones.pendiente()).toBeUndefined();
 	});
 });
+
+describe("cuestionarios", () => {
+	it("devuelve el rechazo de Moodle como error legible", async () => {
+		simularMoodle(() => ({ exception: "moodle_exception", errorcode: "denied", message: "Acceso denegado" }));
+		const { result } = await llamar("cuestionarios", { courseid: 4 });
+		expect(result?.isError).toBe(true);
+		expect(result?.content?.[0].text).toContain("Acceso denegado");
+		expect(peticiones[0].get("courseids[0]")).toBe("4");
+	});
+
+	it("exige quizid antes de consultar Moodle", async () => {
+		const { result, error } = await llamar("revisar_intento", { attemptid: 8 });
+		expect(error?.message ?? result?.content?.[0].text).toContain("quizid");
+		expect(error || result?.isError).toBeTruthy();
+		expect(peticiones).toEqual([]);
+	});
+
+	it.each(["inprogress", "overdue", "abandoned"])("rechaza %s antes de solicitar preguntas", async (state) => {
+		simularMoodle(() => ({ attempts: [{ id: 8, quiz: 3, attempt: 1, state }] }));
+		const { result } = await llamar("revisar_intento", { attemptid: 8, quizid: 3 });
+		expect(result?.isError).toBe(true);
+		expect(result?.content?.[0].text).toContain("terminados");
+		expect(peticiones.map(p => p.get("wsfunction"))).toEqual(["mod_quiz_get_user_attempts"]);
+		expect(peticiones[0].get("status")).toBe("all");
+	});
+
+	it("lista cuestionarios e intentos y revisa el intento terminado por attemptid y quizid", async () => {
+		const attempt = { id: 8, quiz: 3, attempt: 1, state: "finished", sumgrades: 0 };
+		simularMoodle(funcion => {
+			switch (funcion) {
+				case "mod_quiz_get_quizzes_by_courses":
+					return { quizzes: [{ id: 3, coursemodule: 5, name: "Álgebra", attempts: 0, grade: 10 }] };
+				case "mod_quiz_get_user_best_grade":
+					return { hasgrade: true, grade: 0 };
+				case "mod_quiz_get_user_attempts":
+					return { attempts: [attempt] };
+				case "mod_quiz_get_attempt_review":
+					return { attempt, grade: 0, questions: [{ html: '<div class="qtext">Suma</div>' }] };
+			}
+		});
+		const lista = await llamar("cuestionarios", { courseid: 4 });
+		expect(JSON.parse(lista.result!.content![0].text)[0]).toMatchObject({ quizid: 3, cmid: 5, mejor_nota: 0, intentos_permitidos: "ilimitados" });
+		const intentos = await llamar("intentos_cuestionario", { quizid: 3 });
+		expect(JSON.parse(intentos.result!.content![0].text)[0]).toMatchObject({ attemptid: 8, puntuacion: 0 });
+		await servidor.close();
+		await iniciarServidor();
+		const revision = await llamar("revisar_intento", { attemptid: 8, quizid: 3 });
+		expect(peticiones.map(p => p.get("wsfunction"))).toEqual(["mod_quiz_get_user_attempts", "mod_quiz_get_attempt_review"]);
+		expect(revision.result?.content?.[0].text).toContain("Suma");
+		expect(peticiones[peticiones.length - 1].get("page")).toBe("-1");
+	});
+
+	it("conserva el listado cuando falla la mejor nota de un cuestionario", async () => {
+		simularMoodle((funcion, params) => {
+			if (funcion === "mod_quiz_get_quizzes_by_courses") return { quizzes: [{ id: 1 }, { id: 2 }] };
+			if (params.get("quizid") === "1") return { exception: "moodle_exception", message: "Denegado" };
+			return { hasgrade: true, grade: 9 };
+		});
+		const { result } = await llamar("cuestionarios", { courseid: 4 });
+		expect(JSON.parse(result!.content![0].text)).toMatchObject([
+			{ quizid: 1, mejor_nota: null, aviso: expect.stringContaining("Denegado") },
+			{ quizid: 2, mejor_nota: 9 },
+		]);
+	});
+
+	it("tolera listados ausentes", async () => {
+		simularMoodle(() => ({}));
+		expect((await llamar("cuestionarios", { courseid: 4 })).result?.content?.[0].text).toBe("[]");
+		expect((await llamar("intentos_cuestionario", { quizid: 3 })).result?.content?.[0].text).toBe("[]");
+	});
+});

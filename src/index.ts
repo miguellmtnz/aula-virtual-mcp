@@ -8,6 +8,7 @@ import { detectarFormato, extraerOffice, FormatoError } from "./formatos";
 import { GitHubHandler } from "./github-handler";
 import { ConflictoEntrega, comprobarPreparacion, type Pendiente, type Resultado } from "./entregas";
 import { fecha, htmlToText, Moodle, MoodleError, MoodleRechazo } from "./moodle";
+import { transformarCuestionario, transformarIntento, transformarRevision, type Cuestionario, type Intento, type Revision } from "./cuestionarios";
 import { longitudUtf8, textoPlanoAHtml } from "./texto";
 import { extraerPdf } from "./pdf";
 import {
@@ -141,10 +142,69 @@ function createServer() {
 	);
 
 	server.registerTool(
+		"cuestionarios",
+		{
+			description: "Lista los cuestionarios de un curso, fechas, intentos permitidos, nota máxima y mi mejor nota disponible.",
+			inputSchema: z.object({ courseid: z.number().int() }),
+			annotations: ro,
+		},
+		seguro(async ({ courseid }) => {
+			const { quizzes } = await m.call<{ quizzes: Cuestionario[] }>("mod_quiz_get_quizzes_by_courses", { courseids: [courseid] });
+			const listado = [];
+			for (const quiz of quizzes ?? []) {
+				try {
+					const mejor = await m.call<{ hasgrade: boolean; grade?: number }>("mod_quiz_get_user_best_grade", { quizid: quiz.id });
+					listado.push(transformarCuestionario(quiz, mejor.hasgrade ? mejor.grade : undefined));
+				} catch (e) {
+					if (!(e instanceof MoodleError)) throw e;
+					listado.push({ ...transformarCuestionario(quiz), aviso: "No se pudo consultar la mejor nota. " + e.message });
+				}
+			}
+			return json(listado);
+		}),
+	);
+
+	async function intentos(quizid: number) {
+		const { attempts } = await m.call<{ attempts: Intento[] }>("mod_quiz_get_user_attempts", { quizid, status: "all" });
+		return attempts ?? [];
+	}
+
+	server.registerTool(
+		"intentos_cuestionario",
+		{
+			description: "Lista mis intentos por quizid con estado, fechas y suma de puntos sin escalar cuando esté disponible.",
+			inputSchema: z.object({ quizid: z.number().int().positive() }),
+			annotations: ro,
+		},
+		seguro(async ({ quizid }) => json((await intentos(quizid)).map(transformarIntento))),
+	);
+
+	server.registerTool(
+		"revisar_intento",
+		{
+			description: "Revisa un intento terminado con las preguntas, respuestas, notas y comentarios visibles. Pasa el attemptid y el quizid de intentos_cuestionario. Para textos largos usa offset.",
+			inputSchema: z.object({
+				attemptid: z.number().int().positive(),
+				quizid: z.number().int().positive(),
+				offset: z.number().int().min(0).default(0),
+			}),
+			annotations: ro,
+		},
+		seguro(async ({ attemptid, quizid, offset }) => {
+			const intento = (await intentos(quizid)).find(i => i.id === attemptid);
+			if (!intento) throw new MoodleError("El intento no figura entre mis intentos de este cuestionario.");
+			if (intento.state !== "finished") throw new MoodleError("Solo se pueden revisar intentos terminados.");
+			const revision = await m.call<Revision>("mod_quiz_get_attempt_review", { attemptid, page: -1 });
+			if (revision.attempt?.id !== attemptid) throw new MoodleError("Moodle devolvió otro intento.");
+			return paginar(JSON.stringify(transformarRevision(revision, m.origin), null, 1), offset);
+		}),
+	);
+
+	server.registerTool(
 		"temario",
 		{
 			description:
-				"Estructura completa de una asignatura: secciones, actividades y archivos (con su fileurl para leer_recurso). Usa el id de listar_asignaturas.",
+				"Estructura completa de una asignatura: secciones, actividades y archivos (con su fileurl para leer_recurso). Usa el id de listar_asignaturas. Los adjuntos del enunciado de una tarea (assign) no aparecen en el temario. Se obtienen con estado_tarea en adjuntos_enunciado. Para los cuestionarios usa cuestionarios.",
 			inputSchema: z.object({ courseid: z.number().int() }),
 			annotations: ro,
 		},
