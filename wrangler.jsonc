@@ -52,6 +52,9 @@
 		}
 	],
 	// Desactivado por defecto: los logs de Workers se guardan en Cloudflare.
+	"ratelimits": [
+		{ "name": "LIMITE_OAUTH", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } }
+	],
 	"observability": {
 		"enabled": false
 	},

@@ -18,14 +18,15 @@ it("marca casillas, campos vacíos, números y ensayos", () => {
 
 it("quita la bandera y separa la respuesta correcta de la retroalimentación", () => {
 	const { preguntas } = transformarRevision({ attempt, questions: [{
-		html: '<div class="questionflag"><div><input type="checkbox">Marcar pregunta</div></div>' +
+		html: '<div class="info">Pregunta 1. Se puntúa sobre 1</div><div class="qtext">¿Cuál?</div>' +
+			'<div class="questionflag"><div><input type="checkbox">Marcar pregunta</div></div>' +
 			'<input type="checkbox" checked> X' +
 			'<div class="outcome"><div class="feedback"><div class="specificfeedback">Revisa el tema</div>' +
 			'<div class="rightanswer">La respuesta correcta es: X</div></div></div>',
 	}] });
 	expect(preguntas[0].texto).not.toContain("Marcar pregunta");
 	expect(preguntas[0].texto).toContain("[X] X");
-	expect(preguntas[0].texto).toContain("La respuesta correcta es: X");
+	expect(preguntas[0].texto).toBe("¿Cuál?\n[X] X");
 	expect(preguntas[0].retroalimentacion).toBe("Revisa el tema");
 	expect(preguntas[0].respuesta_correcta).toBe("La respuesta correcta es: X");
 });
@@ -36,7 +37,7 @@ it("conserva los bloques completos cuando coinciden fragmentos de texto", () => 
 			'<div class="specificfeedback">Incorrecto</div><div class="comment"><div>Lee el capítulo</div>Dos</div>',
 	}] });
 	expect(preguntas[0]).toMatchObject({
-		texto: "Incorrecto. Revisa el tema\nIncorrecto\nLee el capítulo\nDos",
+		texto: "Lee el capítulo\nDos",
 		retroalimentacion: "Incorrecto. Revisa el tema\nIncorrecto",
 		comentario: "Lee el capítulo\nDos",
 	});
@@ -65,8 +66,8 @@ it("extrae las dos respuestas y sus correcciones sin HTML", () => {
 	expect(revision).toMatchObject({
 		nota: "5,00", retroalimentacion: "Repasa álgebra",
 		preguntas: [
-			{ estado: "gradedright", puntuacion: "1", maxima: 1, texto: "¿Par?\n\n [ ]3\n [X]2\n\n Bien\n2", comentario: null, respuesta_correcta: "2", retroalimentacion: "Bien" },
-			{ estado: "gradedwrong", puntuacion: "0", maxima: 1, texto: "¿Uno más uno?\n\n [respuesta: tres]\n Revisa la suma\ndos\nRepasa", comentario: "Repasa", respuesta_correcta: "dos", retroalimentacion: "Revisa la suma" },
+			{ estado: "gradedright", puntuacion: "1", maxima: 1, texto: "¿Par?\n\n [ ]3\n [X]2", comentario: null, respuesta_correcta: "2", retroalimentacion: "Bien" },
+			{ estado: "gradedwrong", puntuacion: "0", maxima: 1, texto: "¿Uno más uno?\n\n [respuesta: tres]\n Repasa", comentario: "Repasa", respuesta_correcta: "dos", retroalimentacion: "Revisa la suma" },
 		],
 	});
 });

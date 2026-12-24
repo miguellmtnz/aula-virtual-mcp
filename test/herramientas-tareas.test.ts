@@ -208,7 +208,77 @@ describe("herramientas MCP de tareas", () => {
 	});
 });
 
+describe("temario", () => {
+	const secciones = [
+		{ name: "Bloque I", modules: [] },
+		{ name: "Bloque II", summary: "", modules: [
+			{ id: 1, modname: "resource", name: "PDF", instance: 10, url: "https://aula.example/mod/resource/view.php?id=1",
+				contents: [{ type: "file", filename: "x.PDF", filepath: "/", filesize: 42, mimetype: "application/pdf",
+					fileurl: "https://aula.example/webservice/pluginfile.php/7/x.PDF?forcedownload=1" }] },
+			{ id: 2, modname: "lti", name: "Práctica", instance: 11, description: "", contents: [] },
+			{ id: 3, modname: "quiz", name: "Test", instance: 12 },
+		] },
+		{ name: "Bloque III", modules: [] },
+	];
+
+	it("conserva un fileurl que no se puede acortar sin romper el temario", async () => {
+		simularMoodle(() => [{ name: "Raro", modules: [{ id: 9, modname: "resource", name: "R",
+			contents: [{ type: "file", filename: "r.pdf", filesize: 1, fileurl: "https://otro.example/r.pdf" }] }] }]);
+		const { result } = await llamar("temario", { courseid: 1 });
+		expect(result?.isError).toBeFalsy();
+		expect(JSON.parse(result!.content![0].text)[0].modulos[0].archivos[0].fileurl).toBe("https://otro.example/r.pdf");
+	});
+	beforeEach(() => simularMoodle(() => secciones));
+
+	it("compacta módulos y archivos", async () => {
+		const { result } = await llamar("temario", { courseid: 1 });
+		const texto = result!.content![0].text;
+		expect(texto).toBe(JSON.stringify([
+			{ seccion: "Bloque I", modulos: [] },
+			{ seccion: "Bloque II", modulos: [
+				{ cmid: 1, tipo: "resource", nombre: "PDF", archivos: [{ nombre: "x.PDF", bytes: 42, fileurl: "7/x.PDF" }] },
+				{ cmid: 2, tipo: "lti", nombre: "Práctica" },
+				{ cmid: 3, instancia: 12, tipo: "quiz", nombre: "Test" },
+			] },
+			{ seccion: "Bloque III", modulos: [] },
+		]));
+	});
+
+	it("filtra por nombre y lista las secciones si no hay coincidencias", async () => {
+		for (const seccion of ["bloque ii", "BLÓQUE ii"]) {
+			const { result } = await llamar("temario", { courseid: 1, seccion });
+			expect(JSON.parse(result!.content![0].text)).toEqual([expect.objectContaining({ seccion: "Bloque II" })]);
+		}
+		const { result } = await llamar("temario", { courseid: 1, seccion: "Otro" });
+		expect(result?.isError).toBe(true);
+		expect(result!.content![0].text).toContain("Bloque I, Bloque II, Bloque III");
+		const parcial = await llamar("temario", { courseid: 1, seccion: "bloque" });
+		expect(JSON.parse(parcial.result!.content![0].text)).toHaveLength(3);
+	});
+});
+
 describe("leer_recurso", () => {
+	it("descarga la misma URL con ambas formas y rechaza rutas inválidas antes de fetch", async () => {
+		const descargar = vi.fn(async (_url: URL) => new Response("hola", { headers: { "content-type": "text/plain" } }));
+		vi.stubGlobal("fetch", descargar);
+		const url = "https://aula.example/webservice/pluginfile.php/7/x.txt";
+		for (const fileurl of ["7/x.txt", url, url + "?forcedownload=1"]) {
+			const { result } = await llamar("leer_recurso", { fileurl });
+			expect(result?.content?.[0].text).toContain("hola");
+		}
+		expect(descargar.mock.calls.map(([u]) => u.href)).toEqual([url, url, url]);
+		descargar.mockClear();
+		for (const fileurl of ["../x", "a//b", "https://evil/x", "x?token=1", "%2e%2e/x", "7/../x", "7/./x"]) {
+			expect((await llamar("leer_recurso", { fileurl })).result?.isError).toBe(true);
+		}
+		expect(descargar).not.toHaveBeenCalled();
+		for (const fileurl of ["7/Tema%201..pdf", "7/Apuntes...pdf"]) {
+			expect((await llamar("leer_recurso", { fileurl })).result?.isError).toBeFalsy();
+		}
+		expect(descargar.mock.calls.map(([u]) => u.pathname)).toEqual([
+			"/webservice/pluginfile.php/7/Tema%201..pdf", "/webservice/pluginfile.php/7/Apuntes...pdf"]);
+	});
+
 	function adjunto(bytes: Uint8Array, mime: string) {
 		vi.stubGlobal("fetch", async (url: URL, init: RequestInit) => {
 			expect(url.origin).toBe("https://aula.example");
@@ -411,30 +481,64 @@ describe("entregas MCP", () => {
 		});
 	});
 
+	const archivos = [
+		{ nombre: "a.txt", contenido_texto: "€" },
+		{ nombre: "b.txt", contenido_texto: "b" },
+	];
+	const a = { filename: "a.txt", filesize: 3 };
+	const b = { filename: "b.txt", filesize: 1 };
+	const plugins = (files = [b, a], text = "<p>uno<br>dos</p>") => [
+		{ type: "file", fileareas: [{ files }] },
+		{ type: "onlinetext", editorfields: [{ text }] },
+	];
+
 	it.each([
-		{ status: "submitted", segundos: 1, reciente: true },
-		{ status: "draft", segundos: -120, reciente: true },
-		{ status: "submitted", segundos: -121, reciente: false },
-		{ status: "draft", segundos: -121, reciente: false },
-		{ status: "draft", segundos: undefined, reciente: false },
-	])("concilia el guardado con $status y diferencia de $segundos segundos", async ({ status, segundos, reciente }) => {
+		{ caso: "contenido idéntico", enviar: false },
+		{ caso: "envío solicitado", enviar: true },
+		{ caso: "ya submitted", status: "submitted", enviar: true },
+		{ caso: "otro nombre", observado: plugins([b, { ...a, filename: "c.txt" }]), aviso: "archivos" },
+		{ caso: "otro tamaño", observado: plugins([b, { ...a, filesize: 2 }]), aviso: "archivos" },
+		{ caso: "duplicado", observado: plugins([a, a]), aviso: "archivos" },
+		{ caso: "otro texto", observado: plugins([b, a], "otro"), aviso: "texto" },
+		{ caso: "pendiente antigua", antigua: true, aviso: "antigua" },
+		{ caso: "sin plugins", sinPlugins: true, aviso: "archivos" },
+		{ caso: "fecha antigua", segundos: -121, aviso: "fecha" },
+		{ caso: "sin fecha", segundos: null, aviso: "fecha" },
+	])("concilia el guardado con $caso", async ({
+		status = "draft", segundos = 0, observado = plugins(), enviar = false, antigua, sinPlugins, aviso,
+	}) => {
+		vi.spyOn(Moodle.prototype, "uploadDraft").mockResolvedValue(1);
 		simularMoodle(funcion => {
 			if (funcion === "mod_assign_get_assignments") return curso();
 			if (funcion === "mod_assign_get_submission_status") {
-				return estado(status, segundos === undefined ? undefined : ahora / 1000 + segundos);
+				const respuesta = estado(status, segundos === null ? undefined : ahora / 1000 + segundos);
+				if (!sinPlugins) Object.assign(respuesta.lastattempt.submission, { plugins: observado });
+				return respuesta;
 			}
 			throw new Error("Red");
 		});
-		const informe = JSON.parse((await confirmar()).content![0].text);
+		const { id_entrega } = await preparar({
+			archivos, texto_en_linea: "uno  dos", enviar_para_calificar: enviar, acepto_declaracion: true,
+		});
+		if (antigua) {
+			const pendiente = await confirmaciones.pendiente();
+			Reflect.deleteProperty(pendiente!, "archivos");
+			await almacen.put({ pendiente });
+		}
+		const { result } = await llamar("confirmar_entrega", { id_entrega, codigo_totp: "081804" });
+		const informe = JSON.parse(result!.content![0].text);
 		expect(informe.estado_en_moodle).toBe(status);
 		expect(peticiones.map(p => p.get("wsfunction"))).toEqual([
 			"mod_assign_get_assignments", "mod_assign_save_submission", "mod_assign_get_submission_status",
 		]);
-		if (reciente) {
+		if (!aviso) {
+			if (enviar && status === "draft") expect(informe.envio_no_intentado).toEqual(expect.any(String));
+			else expect(informe).not.toHaveProperty("envio_no_intentado");
 			expect(informe).toMatchObject({ guardada: true, enviada_para_calificar: status === "submitted" });
 			expect(await confirmaciones.pendiente()).toBeUndefined();
 		} else {
 			expect(informe.incierta).toBe(true);
+			expect(informe.aviso_conciliacion).toContain(aviso);
 			expect(informe).not.toHaveProperty("guardada");
 			expect(informe).not.toHaveProperty("enviada_para_calificar");
 			expect(await confirmaciones.pendiente()).toMatchObject({ estado: "incierta" });

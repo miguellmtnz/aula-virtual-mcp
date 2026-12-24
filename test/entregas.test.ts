@@ -5,7 +5,7 @@ import { finalizar, pendiente, preparar, reservar, type Pendiente } from "../src
 const minuto = 60_000;
 const entrega: Pendiente = {
 	id: "a", estado: "lista", expira: 15 * minuto, assignmentid: 1, nombre: "Tarea",
-	curso: "Curso", itemid: null, texto: "texto", enviar_para_calificar: true, acepta_declaracion: false,
+	curso: "Curso", itemid: null, archivos: [], texto: "texto", enviar_para_calificar: true, acepta_declaracion: false,
 };
 
 const secreto = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

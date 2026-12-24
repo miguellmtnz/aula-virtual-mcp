@@ -27,6 +27,8 @@ function flatten(params: Params, prefix = "", out = new URLSearchParams()): URLS
 	return out;
 }
 
+const prefijoArchivo = "/webservice/pluginfile.php/";
+
 export class Moodle {
 	readonly origin: string;
 	constructor(baseUrl: string, private token: string) {
@@ -49,6 +51,13 @@ export class Moodle {
 
 	// Solo se permiten URLs de archivos del propio Moodle; nunca hosts arbitrarios.
 	assertFileUrl(raw: string): URL {
+		if (!/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+			const ruta = raw.replace(/%2e/gi, ".").replace(/%2f/gi, "/");
+			if (!ruta || ruta.startsWith("/") || /(?:^|\/)\.{1,2}(?:\/|$)|\/\/|[?#\\]|[\x00-\x1f]/.test(ruta)) {
+				throw new MoodleError("Ruta de archivo no válida");
+			}
+			raw = this.origin + prefijoArchivo + raw;
+		}
 		let u: URL;
 		try {
 			u = new URL(raw);
@@ -57,10 +66,14 @@ export class Moodle {
 		}
 		if (u.origin !== this.origin) throw new MoodleError(`Solo se permiten URLs de ${this.origin}`);
 		if (u.pathname.startsWith("/pluginfile.php/")) u.pathname = "/webservice" + u.pathname;
-		if (!u.pathname.startsWith("/webservice/pluginfile.php/")) {
+		if (!u.pathname.startsWith(prefijoArchivo)) {
 			throw new MoodleError("Solo se permiten URLs de archivos (pluginfile.php) del aula virtual");
 		}
 		return u;
+	}
+
+	rutaArchivo(raw: string): string {
+		return this.assertFileUrl(raw).pathname.slice(prefijoArchivo.length);
 	}
 
 	async download(raw: string, maxBytes: number): Promise<{ bytes: Uint8Array; mime: string; urlNavegador: string }> {
@@ -68,6 +81,7 @@ export class Moodle {
 		u.username = "";
 		u.password = "";
 		u.hash = "";
+		u.searchParams.delete("forcedownload");
 		for (const [clave, valor] of Array.from(u.searchParams)) {
 			if (/^(?:ws)?token$/i.test(clave) || (this.token && valor.includes(this.token))) u.searchParams.delete(clave);
 		}

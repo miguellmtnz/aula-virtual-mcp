@@ -12,6 +12,7 @@ export type Pendiente = {
 	nombre: string;
 	curso: string;
 	itemid: number | null;
+	archivos: { nombre: string; bytes: number }[];
 	texto: string | null;
 	enviar_para_calificar: boolean;
 	acepta_declaracion: boolean;

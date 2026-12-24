@@ -107,10 +107,10 @@ function* bloques(html: string, clases: string[]) {
 	}
 }
 
-function quitarBloques(html: string, clase: string) {
+function quitarBloques(html: string, ...clases: string[]) {
 	let resultado = "";
 	let fin = 0;
-	for (const bloque of bloques(html, [clase])) {
+	for (const bloque of bloques(html, clases)) {
 		resultado += html.slice(fin, bloque.inicio);
 		fin = bloque.fin;
 	}
@@ -160,7 +160,8 @@ export function transformarRevision(r: Revision, origen?: string) {
 			return {
 				numero: q.questionnumber ?? q.number ?? null, tipo: q.type ?? null, estado: q.state ?? null,
 				puntuacion: q.mark === "" ? null : q.mark ?? null, maxima: q.maxmark ?? null,
-				texto: htmlToText(html),
+				texto: htmlToText(quitarBloques(html, "info", "rightanswer", "specificfeedback",
+					"generalfeedback", "feedback", "outcome")),
 				respuesta_correcta: textoBloques(html, ["rightanswer"]),
 				retroalimentacion: textoBloques(quitarBloques(html, "rightanswer"), ["specificfeedback", "generalfeedback", "feedback"]),
 				comentario: textoBloques(html, ["comment"]),

@@ -11,8 +11,8 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 | Herramienta | Tipo | Descripción |
 |---|---|---|
 | `listar_asignaturas` | lectura | Cursos en los que estoy matriculado |
-| `temario` | lectura | Secciones, actividades y archivos de un curso |
-| `leer_recurso` | lectura | Texto de un archivo del aula: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), texto, HTML y código. Detecta el formato por la firma de bytes. En PDF, las páginas cuyas fuentes Type 3 no tienen mapa Unicode se marcan con un aviso (con la `url_navegador`) en lugar de devolver texto basura, y el PDF original (hasta 8 MiB) se adjunta como recurso para que el cliente lo lea como documento (`adjuntar_pdf`: `auto`, `siempre`, `nunca`). Se procesan hasta 300 páginas; los binarios (`.pkt`, vídeo, imágenes…) devuelven metadatos y `url_navegador`. Solo `pluginfile.php` del propio Moodle, máx. 25 MiB, con límites contra zip bombs y XML sin DTD |
+| `temario` | lectura | Secciones, actividades y archivos de un curso en JSON compacto. `fileurl` va en forma corta (ruta tras `/webservice/pluginfile.php/`, que `leer_recurso` acepta). Filtra con `seccion`: coincidencia exacta primero y, si no la hay, parcial, sin distinguir mayúsculas ni acentos. Enlace de una actividad: `<aula>/mod/<tipo>/view.php?id=<cmid>` |
+| `leer_recurso` | lectura | Texto de un archivo del aula: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), texto, HTML y código. Detecta el formato por la firma de bytes. En PDF, las páginas cuyas fuentes Type 3 no tienen mapa Unicode se marcan con un aviso (con la `url_navegador`) en lugar de devolver texto basura, y el PDF original (hasta 8 MiB) se adjunta como recurso para que el cliente lo lea como documento (`adjuntar_pdf`: `auto`, `siempre`, `nunca`). Se procesan hasta 300 páginas; los binarios (`.pkt`, vídeo, imágenes…) devuelven metadatos y `url_navegador`. Acepta `fileurl` completo o corto; solo `pluginfile.php` del propio Moodle (la forma corta rechaza segmentos `.`/`..`, `//`, `?` y `#`), máx. 25 MiB, con límites contra zip bombs y XML sin DTD |
 | `leer_pagina` | lectura | Contenido de una actividad de tipo página |
 | `avisos` | lectura | Últimos mensajes de los foros de avisos (o de todos con `solo_avisos=false`), por fecha de creación descendente |
 | `tareas_pendientes` | lectura | Eventos con fecha del calendario; en tareas devuelve `cmid` y `assignmentid` |
@@ -20,7 +20,7 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 | `calificaciones` | lectura | Libro de calificaciones de una asignatura: nota, porcentaje, rango y comentario por elemento |
 | `cuestionarios` | lectura | Cuestionarios de una asignatura: fechas, intentos permitidos, nota máxima y mi mejor nota |
 | `intentos_cuestionario` | lectura | Mis intentos de un cuestionario con estado, fechas y puntuación |
-| `revisar_intento` | lectura | Revisión de un intento **terminado** (`attemptid` + `quizid`): por pregunta, estado, puntuación, texto con mis respuestas marcadas, respuesta correcta, retroalimentación y comentario, según lo que permitan las opciones de revisión del cuestionario. Nunca lee intentos abiertos ni inicia, guarda o envía intentos |
+| `revisar_intento` | lectura | Revisión de un intento **terminado** (`attemptid` + `quizid`): por pregunta, estado, puntuación, texto con mis respuestas marcadas (sin repetir cabecera, respuesta correcta ni retroalimentación, que van en sus campos), respuesta correcta, retroalimentación y comentario, según lo que permitan las opciones de revisión del cuestionario. Nunca lee intentos abiertos ni inicia, guarda o envía intentos |
 | `preparar_entrega` | escritura (borrador) | Sube archivos al área de borradores y guarda **una** entrega pendiente (15 min). No entrega nada |
 | `confirmar_entrega` | escritura | Entrega lo preparado. Exige un código TOTP de 6 dígitos |
 
@@ -39,6 +39,10 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 - **Secretos:** se guardan como secretos del Worker (`wrangler secret put` o `--secrets-file`), nunca en el repositorio.
 
 ## Privacidad
+
+El binding opcional de Workers Rate Limiting `LIMITE_OAUTH` admite la configuración `"ratelimits": [{ "name": "LIMITE_OAUTH", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } }]`. Limita a 20 peticiones cada 60 segundos por IP y grupo de rutas. `/register` y `/token` tienen límites independientes. `/authorize` y `/callback` comparten el suyo. Sin el binding, el Worker avisa una sola vez y permite las peticiones sin límite.
+
+El registro dinámico exige URI de redirección HTTPS con host. Solo admite HTTP para `localhost`, `127.0.0.1` y `[::1]`. Rechaza URI mal formadas, con credenciales o con fragmentos.
 
 `REDACTAR_NOMBRES` vale `"1"` por defecto: `avisos` devuelve `"autor": "(oculto)"` en lugar del nombre de quien escribe. Limitación: si un mensaje menciona a alguien en su texto, ese nombre sigue apareciendo.
 

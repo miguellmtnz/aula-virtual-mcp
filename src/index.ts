@@ -6,6 +6,7 @@ import { createMcpHandler, getMcpAuthContext } from "agents/mcp/server";
 import { z } from "zod";
 import { detectarFormato, extraerOffice, FormatoError } from "./formatos";
 import { GitHubHandler } from "./github-handler";
+import { claveLimite, redirectUriPermitida } from "./limites";
 import { ConflictoEntrega, comprobarPreparacion, type Pendiente, type Resultado } from "./entregas";
 import { fecha, htmlToText, Moodle, MoodleError, MoodleRechazo } from "./moodle";
 import { transformarCuestionario, transformarIntento, transformarRevision, type Cuestionario, type Intento, type Revision } from "./cuestionarios";
@@ -40,7 +41,7 @@ async function sha256(b: Uint8Array): Promise<string> {
 }
 
 const texto = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
-const json = (o: unknown) => texto(JSON.stringify(o, null, 1));
+const json = (o: unknown) => texto(JSON.stringify(o));
 
 function paginar(t: string, offset: number) {
 	const trozo = t.slice(offset, offset + MAX_CHARS);
@@ -67,16 +68,53 @@ async function miUserId(m: Moodle): Promise<number> {
 	return userIdCache!;
 }
 
+function contenidoEntrega(plugins: unknown) {
+	const contenido: { archivos?: Pendiente["archivos"]; texto?: string } = {};
+	if (!Array.isArray(plugins) || !plugins.every(plugin => typeof plugin?.type === "string")) return contenido;
+
+	const archivos: Pendiente["archivos"] = [];
+	const areas = plugins.filter(plugin => plugin.type === "file").map(plugin => plugin.fileareas);
+	if (areas.every(Array.isArray) && areas.flat().every(area => Array.isArray(area?.files))) {
+		const files = areas.flat().flatMap(area => area.files);
+		if (files.every(f => typeof f?.filename === "string" && Number.isSafeInteger(f.filesize) && f.filesize >= 0)) {
+			contenido.archivos = files.map(f => ({ nombre: f.filename, bytes: f.filesize }));
+		}
+	}
+
+	const editores = plugins.filter(plugin => plugin.type === "onlinetext").map(plugin => plugin.editorfields);
+	if (editores.every(Array.isArray) && editores.flat().every(campo => typeof campo?.text === "string")) {
+		contenido.texto = editores.flat().map(campo => htmlToText(campo.text)).join("\n");
+	}
+	return contenido;
+}
+
+function diferenciaContenido(p: Pendiente, observado: ReturnType<typeof contenidoEntrega>) {
+	if (!Array.isArray(p.archivos)) return "La pendiente antigua carece de datos de archivos.";
+	if (!observado.archivos) return "Moodle no devolvió datos suficientes para verificar los archivos.";
+	const claves = (archivos: Pendiente["archivos"]) =>
+		archivos.map(({ nombre, bytes }) => JSON.stringify([nombre, bytes])).sort();
+	const preparados = claves(p.archivos);
+	const actuales = claves(observado.archivos);
+	if (preparados.length !== actuales.length || preparados.some((clave, i) => clave !== actuales[i])) {
+		return "Los nombres o tamaños de los archivos difieren de los preparados.";
+	}
+	if (p.texto !== null) {
+		if (observado.texto === undefined) return "Moodle no devolvió el texto en línea.";
+		const normalizar = (texto: string) => texto.replace(/\s+/g, " ").trim();
+		if (normalizar(p.texto) !== normalizar(observado.texto)) return "El texto en línea difiere del preparado.";
+	}
+}
+
 async function consultarEstado(m: Moodle, assignmentid: number) {
 	const respuesta = await m.call("mod_assign_get_submission_status", { assignid: assignmentid });
 	const intento = respuesta?.lastattempt;
 	if (intento && typeof intento === "object" && !Array.isArray(intento) && intento.submission === undefined) {
-		return { estado_en_moodle: "sin_entrega", modificada: null, timemodified: null };
+		return { estado_en_moodle: "sin_entrega", modificada: null, timemodified: null, contenido: {} };
 	}
 	const entrega = intento?.submission;
 	if (typeof entrega?.status !== "string" || !entrega.status) throw new MoodleError("Moodle no devolvió el estado de la entrega");
 	const timemodified = Number.isFinite(entrega.timemodified) ? Number(entrega.timemodified) : null;
-	return { estado_en_moodle: entrega.status as string, modificada: fecha(timemodified ?? 0), timemodified };
+	return { estado_en_moodle: entrega.status as string, modificada: fecha(timemodified ?? 0), timemodified, contenido: contenidoEntrega(entrega.plugins) };
 }
 
 async function aplicarEntrega(llamar: () => Promise<unknown>) {
@@ -99,18 +137,22 @@ function detalleError(error: unknown) {
 
 async function conciliar(m: Moodle, p: Pendiente, informe: Record<string, unknown>, error: Error) {
 	try {
-		const { timemodified, ...estado } = await consultarEstado(m, p.assignmentid);
+		const { timemodified, contenido, ...estado } = await consultarEstado(m, p.assignmentid);
 		Object.assign(informe, estado);
 		const reciente = timemodified !== null && p.avance !== undefined && timemodified * 1000 >= p.avance - 120_000;
 		const reconocida = estado.estado_en_moodle === "submitted" || estado.estado_en_moodle === "draft";
-		if (reconocida && (informe.guardada || reciente)) {
+		const diferencia = informe.guardada ? undefined : diferenciaContenido(p, contenido);
+		if (reconocida && !diferencia && (informe.guardada || reciente)) {
+			if (!informe.guardada && p.enviar_para_calificar && estado.estado_en_moodle !== "submitted") {
+				informe.envio_no_intentado = "El guardado se verificó tras perder la respuesta. No se solicitó el envío para calificar.";
+			}
 			informe.aviso_moodle = detalleError(error);
 			informe.guardada = true;
 			informe.enviada_para_calificar = estado.estado_en_moodle === "submitted";
 			return;
 		}
 		if (reconocida) {
-			informe.aviso_conciliacion = "La fecha de Moodle no permite atribuir la entrega observada a este intento.";
+			informe.aviso_conciliacion = diferencia ?? "La fecha de Moodle no permite atribuir la entrega observada a este intento.";
 		}
 	} catch (e) {
 		informe.aviso_consulta = `Falló la consulta de estado a Moodle (${detalleError(e)})`;
@@ -127,6 +169,15 @@ function createServer() {
 	if (!props || props.login.toLowerCase() !== env.ALLOWED_GITHUB_LOGIN.toLowerCase()) return server;
 
 	const m = new Moodle(env.MOODLE_URL, env.MOODLE_TOKEN);
+	// Un fileurl inesperado no debe tumbar todo el temario: se conserva tal cual.
+	const rutaCorta = (fileurl: string) => {
+		try {
+			return m.rutaArchivo(fileurl);
+		} catch (e) {
+			console.warn("fileurl no acortable", e instanceof Error ? e.message : e);
+			return fileurl;
+		}
+	};
 	const redactar = (env.REDACTAR_NOMBRES as string) === "1";
 	const ro = { readOnlyHint: true, openWorldHint: false };
 
@@ -196,7 +247,7 @@ function createServer() {
 			if (intento.state !== "finished") throw new MoodleError("Solo se pueden revisar intentos terminados.");
 			const revision = await m.call<Revision>("mod_quiz_get_attempt_review", { attemptid, page: -1 });
 			if (revision.attempt?.id !== attemptid) throw new MoodleError("Moodle devolvió otro intento.");
-			return paginar(JSON.stringify(transformarRevision(revision, m.origin), null, 1), offset);
+			return paginar(JSON.stringify(transformarRevision(revision, m.origin)), offset);
 		}),
 	);
 
@@ -204,29 +255,43 @@ function createServer() {
 		"temario",
 		{
 			description:
-				"Estructura completa de una asignatura: secciones, actividades y archivos (con su fileurl para leer_recurso). Usa el id de listar_asignaturas. Los adjuntos del enunciado de una tarea (assign) no aparecen en el temario. Se obtienen con estado_tarea en adjuntos_enunciado. Para los cuestionarios usa cuestionarios.",
-			inputSchema: z.object({ courseid: z.number().int() }),
+				`Secciones, actividades y archivos de una asignatura con fileurl corto para leer_recurso. Enlace de una actividad: ${m.origin}/mod/<tipo>/view.php?id=<cmid>. Usa seccion para filtrar por nombre sin distinguir mayúsculas ni acentos. Usa el id de listar_asignaturas. Los adjuntos del enunciado de una tarea (assign) no aparecen en el temario. Se obtienen con estado_tarea en adjuntos_enunciado. Para los cuestionarios usa cuestionarios.`,
+			inputSchema: z.object({ courseid: z.number().int(), seccion: z.string().optional() }),
 			annotations: ro,
 		},
-		seguro(async ({ courseid }) => {
+		seguro(async ({ courseid, seccion }) => {
 			const secciones: any[] = await m.call("core_course_get_contents", { courseid });
-			return json(
-				secciones.map((s) => ({
-					seccion: s.name,
-					resumen: htmlToText(s.summary) || undefined,
-					modulos: (s.modules ?? []).map((mod: any) => ({
+			const normalizar = (nombre: string) => nombre.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+			const buscada = seccion === undefined ? "" : normalizar(seccion);
+			const exactas = secciones.filter(s => normalizar(s.name) === buscada);
+			const seleccion = seccion === undefined ? secciones :
+				exactas.length ? exactas : secciones.filter(s => normalizar(s.name).includes(buscada));
+			if (seccion !== undefined && !seleccion.length) {
+				throw new MoodleError(`Sección no encontrada. Secciones disponibles: ${secciones.map(s => s.name).join(", ")}`);
+			}
+			return json(seleccion.map(s => ({
+				seccion: s.name,
+				resumen: htmlToText(s.summary) || undefined,
+				modulos: (s.modules ?? []).map((mod: any) => {
+					const archivos = (mod.contents ?? [])
+						.filter((f: any) => f.type === "file")
+						.map((f: any) => ({
+							nombre: f.filename,
+							bytes: f.filesize,
+							fileurl: rutaCorta(f.fileurl),
+							ruta: f.filepath === "/" ? undefined : f.filepath,
+							mime: /\.(pdf|docx|pptx|xlsx|txt|java|c|py|html|zip|png|jpg)$/i.test(f.filename) ? undefined : f.mimetype,
+						}));
+					return {
 						cmid: mod.id,
-						instancia: mod.instance,
+						instancia: ["quiz", "assign", "forum"].includes(mod.modname) ? mod.instance : undefined,
 						tipo: mod.modname,
 						nombre: mod.name,
 						descripcion: htmlToText(mod.description) || undefined,
-						url: mod.url,
-						archivos: (mod.contents ?? [])
-							.filter((f: any) => f.type === "file")
-							.map((f: any) => ({ nombre: f.filename, ruta: f.filepath, mime: f.mimetype, bytes: f.filesize, fileurl: f.fileurl })),
-					})),
-				})),
-			);
+						archivos: archivos.length ? archivos : undefined,
+					};
+				}),
+			})));
 		}),
 	);
 
@@ -234,9 +299,9 @@ function createServer() {
 		"leer_recurso",
 		{
 			description:
-				"Descarga un archivo del aula virtual (fileurl de temario) y devuelve su texto. Soporta PDF, DOCX, PPTX, XLSX y texto plano/HTML/código. Para textos largos usa offset. En la primera respuesta puede adjuntar el PDF original de hasta 8 MiB.",
+				"Descarga un archivo del aula virtual (fileurl corto de temario o URL completa del aula) y devuelve su texto. Soporta PDF, DOCX, PPTX, XLSX y texto plano/HTML/código. Para textos largos usa offset. En la primera respuesta puede adjuntar el PDF original de hasta 8 MiB.",
 			inputSchema: z.object({
-				fileurl: z.string().url(),
+				fileurl: z.string(),
 				offset: z.number().int().min(0).default(0),
 				adjuntar_pdf: z.enum(["auto", "siempre", "nunca"]).default("auto")
 					.describe("auto adjunta el PDF si hay páginas sin texto extraíble o con extracción parcial. siempre adjunta cualquier PDF dentro del límite. nunca omite el adjunto."),
@@ -516,6 +581,7 @@ function createServer() {
 				nombre: a.name,
 				curso: curso.fullname,
 				itemid,
+				archivos: resumenArchivos.map(({ nombre, bytes }) => ({ nombre, bytes })),
 				texto: texto_en_linea ?? null,
 				enviar_para_calificar: enviar_para_calificar && !definitiva,
 				acepta_declaracion: requiereDeclaracion,
@@ -628,7 +694,7 @@ const apiHandler = {
 
 export { Confirmaciones } from "./confirmaciones";
 
-export default new OAuthProvider<Env>({
+const proveedor = new OAuthProvider<Env>({
 	apiHandler,
 	apiRoute: "/mcp",
 	authorizeEndpoint: "/authorize",
@@ -637,3 +703,43 @@ export default new OAuthProvider<Env>({
 	tokenEndpoint: "/token",
 	resourceMetadata: { resource: env.MCP_RESOURCE },
 });
+
+let avisadoSinLimite = false;
+
+async function registroInvalido(request: Request): Promise<boolean> {
+	const cuerpo = await request.clone().text();
+	let registro;
+	try {
+		registro = JSON.parse(cuerpo);
+	} catch (error) {
+		if (error instanceof SyntaxError) return false;
+		throw error;
+	}
+	const uris = registro?.redirect_uris;
+	return Array.isArray(uris) && uris.some(uri => !redirectUriPermitida(uri));
+}
+
+export default {
+	async fetch(request: Request, bindings: Env & { LIMITE_OAUTH?: RateLimit }, ctx: ExecutionContext) {
+		const key = claveLimite(request);
+		if (key) {
+			if (bindings.LIMITE_OAUTH) {
+				const { success } = await bindings.LIMITE_OAUTH.limit({ key });
+				if (!success) {
+					return Response.json({ error: "rate_limited" }, {
+						status: 429,
+						headers: { "Retry-After": "60" },
+					});
+				}
+			} else if (!avisadoSinLimite) {
+				console.warn("Falta LIMITE_OAUTH. Las peticiones OAuth pasan sin límite.");
+				avisadoSinLimite = true;
+			}
+
+			if (request.method === "POST" && new URL(request.url).pathname === "/register" && await registroInvalido(request)) {
+				return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
+			}
+		}
+		return proveedor.fetch(request, bindings, ctx);
+	},
+};
