@@ -29,8 +29,18 @@ describe("detección y extracción de recursos", () => {
 		expect(detectarFormato(strToU8("<tema>Qué tal</tema>"), "application/xml", "tema.xml")).toEqual({
 			tipo: "texto", mime: "application/xml", texto: "<tema>Qué tal</tema>",
 		});
-		for (const bytes of [Uint8Array.of(0xc3, 0x28), Uint8Array.of(65, 0, 66)]) {
-			expect(detectarFormato(bytes, "text/plain", "falso.txt").tipo).toBe("binario");
+		expect(detectarFormato(Uint8Array.of(0xc3, 0x28), "", "datos.bin").tipo).toBe("binario");
+		expect(detectarFormato(Uint8Array.of(65, 0, 66), "text/plain", "falso.txt").tipo).toBe("binario");
+	});
+
+	it("detecta Windows-1252 por MIME o extensión y UTF-16 por BOM", () => {
+		const bytes = Uint8Array.of(0x61, 0xf1, 0x6f);
+		const esperado = { tipo: "texto", texto: "año", codificacion: "windows-1252" };
+		expect(detectarFormato(bytes, "text/x-c", "tema.c")).toMatchObject(esperado);
+		expect(detectarFormato(bytes, "", "tema.C")).toMatchObject(esperado);
+		expect(detectarFormato(bytes, "application/json", "datos")).toMatchObject(esperado);
+		for (const bom of [[255, 254, 97, 0], [254, 255, 0, 97]]) {
+			expect(detectarFormato(Uint8Array.from(bom), "", "tema.txt")).toMatchObject({ tipo: "texto", texto: "a" });
 		}
 	});
 

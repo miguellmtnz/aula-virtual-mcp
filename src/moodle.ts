@@ -2,7 +2,11 @@
 
 export class MoodleError extends Error {}
 /** Moodle respondió con una excepción explícita: la operación no se aplicó. */
-export class MoodleRechazo extends MoodleError {}
+export class MoodleRechazo extends MoodleError {
+	constructor(message: string, readonly errorcode?: string) {
+		super(message);
+	}
+}
 
 type Scalar = string | number | boolean | undefined;
 interface Params {
@@ -38,7 +42,7 @@ export class Moodle {
 		if (!resp.ok) throw new MoodleError(`${wsfunction}: HTTP ${resp.status}`);
 		const data: any = await resp.json();
 		if (data && typeof data === "object" && "exception" in data) {
-			throw new MoodleRechazo(`${wsfunction}: ${data.errorcode} - ${data.message}`);
+			throw new MoodleRechazo(`${wsfunction}: ${data.errorcode} - ${data.message}`, data.errorcode);
 		}
 		return data as T;
 	}

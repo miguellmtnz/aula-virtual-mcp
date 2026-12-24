@@ -102,7 +102,7 @@ app.post("/authorize", async (c) => {
 			return error.toResponse();
 		}
 		// Unexpected non-OAuth error
-		return c.text(`Internal server error: ${error.message}`, 500);
+		return c.text("Internal server error", 500);
 	}
 });
 

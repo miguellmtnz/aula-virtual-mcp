@@ -42,12 +42,42 @@ export function clasificarPagina(items: readonly ItemPdf[], fuentesSinMapa: Read
 	};
 }
 
-export async function extraerPdf(bytes: Uint8Array) {
+const MAX_PAGINAS_PDF = 300;
+
+export async function extraerPdf(bytes: Uint8Array, cache: Pick<Cache, "match" | "put"> | undefined = typeof caches !== "undefined" ? caches.default : undefined) {
+	let clave: string | undefined;
+	if (cache) {
+		try {
+			const hash = await crypto.subtle.digest("SHA-256", bytes);
+			clave = "https://cache.invalid/pdf/" + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+			const respuesta = await cache.match(clave);
+			if (respuesta) {
+				const datos = await respuesta.json<Awaited<ReturnType<typeof procesarPdf>>>();
+				if (typeof datos?.texto === "string" && typeof datos.tienePaginasIlegibles === "boolean") return datos;
+				console.warn("Entrada de caché PDF inválida");
+			}
+		} catch (error) {
+			console.warn("Fallo al consultar la caché PDF", error);
+		}
+	}
+	const resultado = await procesarPdf(bytes);
+	if (cache && clave) {
+		try {
+			await cache.put(clave, Response.json(resultado, { headers: { "Cache-Control": "public, max-age=3600" } }));
+		} catch (error) {
+			console.warn("Fallo al guardar en la caché PDF", error);
+		}
+	}
+	return resultado;
+}
+
+async function procesarPdf(bytes: Uint8Array) {
 	const pdf = await getDocumentProxy(bytes);
 	try {
 		const itemsPorPagina: ItemPdf[][] = [];
 		const fuentesSinMapa = new Set<string>();
-		for (let numero = 1; numero <= pdf.numPages; numero++) {
+		const limite = Math.min(pdf.numPages, MAX_PAGINAS_PDF);
+		for (let numero = 1; numero <= limite; numero++) {
 			const pagina = await pdf.getPage(numero);
 			// La lista de operadores carga las fuentes en commonObjs para identificar esos items.
 			await pagina.getOperatorList();
@@ -74,7 +104,10 @@ export async function extraerPdf(bytes: Uint8Array) {
 			return `--- Página ${indice + 1}/${pdf.numPages} (${estado}) ---\n${contenido}`;
 		});
 		if (todasSinTexto) {
-			paginas.unshift(`[PDF de ${pdf.numPages} páginas sin texto extraíble: probablemente escaneado]`);
+			paginas.unshift(`[PDF de ${limite} páginas sin texto extraíble: probablemente escaneado]`);
+		}
+		if (limite < pdf.numPages) {
+			paginas.unshift(`[PDF recortado: solo se procesaron las primeras ${limite} de ${pdf.numPages} páginas]`);
 		}
 		return { texto: paginas.join("\n\n"), tienePaginasIlegibles };
 	} finally {

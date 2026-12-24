@@ -2,6 +2,10 @@ import { InMemoryTransport, type McpServer } from "@modelcontextprotocol/server"
 import { randomBytes } from "node:crypto";
 import { strToU8, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Moodle } from "../src/moodle";
+
+import * as entregas from "../src/entregas";
+import { memoria } from "./fixtures/memoria";
 import { MAX_ZIP_BYTES } from "../src/formatos";
 import estadoCalificado from "./fixtures/estado-calificado.json";
 import { cabecera, generarPdf, textoCorrecto } from "./fixtures/pdf";
@@ -9,12 +13,24 @@ import tareas from "./fixtures/tareas.json";
 
 const { capturarServidor } = vi.hoisted(() => ({ capturarServidor: vi.fn<(_: () => McpServer) => void>() }));
 
+let almacen: ReturnType<typeof memoria>;
+const ahora = 1_111_111_109_000;
+const confirmaciones = {
+	pendiente: () => entregas.pendiente(almacen, ahora),
+	preparar: (p: entregas.Pendiente, id?: string) => entregas.preparar(almacen, ahora, p, id),
+	reservar: (id: string, codigo: string, secreto: string) => entregas.reservar(almacen, ahora, id, codigo, secreto),
+	finalizar: (id: string, resultado: entregas.Resultado) => entregas.finalizar(almacen, ahora, id, resultado),
+};
+
+const { configuracion } = vi.hoisted(() => ({ configuracion: { redactar: "1" } }));
 vi.mock("cloudflare:workers", () => ({
 	env: {
+		CONFIRMACIONES: { idFromName: () => "unico", get: () => confirmaciones },
+		TOTP_SECRET: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
 		ALLOWED_GITHUB_LOGIN: "usuario-sintetico",
 		MOODLE_URL: "https://aula.example",
 		MOODLE_TOKEN: "token-sintetico",
-		REDACTAR_NOMBRES: "1",
+		get REDACTAR_NOMBRES() { return configuracion.redactar; },
 	},
 }));
 vi.mock("agents/mcp/server", () => ({
@@ -26,7 +42,7 @@ vi.mock("../src/github-handler", () => ({ GitHubHandler: {} }));
 vi.mock("../src/confirmaciones", () => ({ Confirmaciones: class {} }));
 
 type Respuesta = {
-	result?: { content?: Array<{ text: string }>; isError?: boolean; tools?: unknown[] };
+	result?: { content?: Array<{ text: string; resource?: { blob: string } }>; isError?: boolean; tools?: unknown[] };
 	error?: { message: string };
 };
 
@@ -58,6 +74,12 @@ function simularMoodle(responder: (funcion: string, params: URLSearchParams) => 
 }
 
 beforeEach(async () => {
+	configuracion.redactar = "1";
+	await iniciarServidor();
+});
+
+async function iniciarServidor() {
+	almacen = memoria();
 	peticiones.length = 0;
 	await import("../src/index");
 	servidor = capturarServidor.mock.calls[0][0]();
@@ -65,14 +87,49 @@ beforeEach(async () => {
 	cliente = extremoCliente;
 	await cliente.start();
 	await servidor.connect(extremoServidor);
-});
+}
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	vi.unstubAllGlobals();
 	await servidor?.close();
 });
 
 describe("herramientas MCP de tareas", () => {
+	it("incluye el aviso nuevo detrás de dos fijados antiguos", async () => {
+		simularMoodle((funcion, params) => {
+			if (funcion === "mod_forum_get_forums_by_courses") return [{ id: 1, type: "news", name: "Avisos" }];
+			expect(params.get("sortorder")).toBe("3");
+			const discussions = [2, 1, 3].map(created => ({
+				created, pinned: created !== 3, name: created === 3 ? "Nuevo" : "Antiguo", message: "Texto",
+			}));
+			return { discussions: discussions.slice(0, Number(params.get("perpage"))) };
+		});
+		const { result } = await llamar("avisos", { courseid: 3, cantidad: 1 });
+		expect(JSON.parse(result!.content![0].text)).toMatchObject([{ asunto: "Nuevo" }]);
+	});
+
+	it.each([
+		[500, "no disponible (HTTP 500)"],
+		[200, null],
+	] as const)("conserva la corrección con perfil HTTP %i", async (status, esperado) => {
+		await servidor.close();
+		configuracion.redactar = "0";
+		await iniciarServidor();
+		vi.stubGlobal("fetch", async (_url: string, { body }: { body: URLSearchParams }) => {
+			switch (body.get("wsfunction")) {
+				case "mod_assign_get_assignments": return Response.json(tareas);
+				case "mod_assign_get_submission_status": return Response.json(estadoCalificado);
+				case "core_user_get_course_user_profiles":
+					return Response.json({ exception: "error", errorcode: "nopermissions" }, { status });
+				default: throw new Error("Petición inesperada");
+			}
+		});
+		const { result } = await llamar("estado_tarea", { courseid: 3, assignmentid: 17 });
+		expect(result?.isError).not.toBe(true);
+		expect(JSON.parse(result!.content![0].text)).toMatchObject({ calificador: esperado, calificacion: "85,00 / 100,00" });
+	});
+
 	it("resuelve los eventos con una petición por curso y consulta el estado con el id devuelto", async () => {
 		simularMoodle((funcion, params) => {
 			switch (funcion) {
@@ -163,11 +220,19 @@ describe("leer_recurso", () => {
 	}
 
 	it("devuelve texto de PDF por página y el enlace de navegador si hay texto ilegible", async () => {
-		adjunto(generarPdf("con mapa", "sin mapa", "mixta"), "application/pdf");
+		const bytes = generarPdf("con mapa", "sin mapa", "mixta");
+		adjunto(bytes, "application/pdf");
 		const fileurl = "https://aula.example/webservice/pluginfile.php/7/practica.pdf?download=1&token=dato-privado&wstoken=token-sintetico";
 		const { result } = await llamar("leer_recurso", { fileurl });
 		expect(result?.isError).not.toBe(true);
-		const [documento, enlace] = result!.content!;
+		const [documento, enlace, recurso] = result!.content!;
+		expect(recurso).toMatchObject({
+			type: "resource",
+			resource: { mimeType: "application/pdf", uri: "https://aula.example/pluginfile.php/7/practica.pdf?download=1" },
+		});
+		expect(new Uint8Array(Buffer.from(recurso.resource!.blob, "base64"))).toEqual(bytes);
+		const sinAdjunto = await llamar("leer_recurso", { fileurl, adjuntar_pdf: "nunca" });
+		expect(sinAdjunto.result?.content).toEqual([documento, enlace]);
 		expect(documento.text).toContain("--- Página 1/3 (texto extraído) ---\n" + textoCorrecto);
 		expect(documento.text).toContain(
 			"--- Página 2/3 (texto no extraíble) ---\n[página con texto no extraíble: la fuente no tiene mapa Unicode]",
@@ -184,6 +249,33 @@ describe("leer_recurso", () => {
 		expect(continuacion.result?.content).toEqual([
 			{ type: "text", text: documento.text.slice(offset) },
 			enlace,
+		]);
+	});
+
+	it("adjunta un PDF legible solo con siempre y offset cero", async () => {
+		const fileurl = "https://aula.example/pluginfile.php/7/practica.pdf";
+		adjunto(generarPdf("con mapa"), "application/pdf");
+		const normal = await llamar("leer_recurso", { fileurl });
+		expect(normal.result?.content).toEqual([{ type: "text", text: expect.stringContaining(textoCorrecto) }]);
+		const forzado = await llamar("leer_recurso", { fileurl, adjuntar_pdf: "siempre" });
+		expect(forzado.result?.content).toEqual([...normal.result!.content!, expect.objectContaining({ type: "resource" })]);
+		const siguiente = await llamar("leer_recurso", { fileurl, adjuntar_pdf: "siempre", offset: 1 });
+		expect(siguiente.result?.content).toEqual([{ type: "text", text: normal.result!.content![0].text.slice(1) }]);
+	});
+
+	it("admite 8 MiB exactos y avisa al superar el límite por un byte", async () => {
+		const fileurl = "https://aula.example/pluginfile.php/7/practica.pdf";
+		const bytes = new Uint8Array(8 * 1024 * 1024 + 1);
+		bytes.set(generarPdf("sin mapa"));
+		adjunto(bytes.subarray(0, -1), "application/pdf");
+		const justo = await llamar("leer_recurso", { fileurl });
+		expect(justo.result?.content?.[2]).toMatchObject({ type: "resource" });
+		adjunto(bytes, "application/pdf");
+		const grande = await llamar("leer_recurso", { fileurl });
+		expect(grande.result?.content).toEqual([
+			{ type: "text", text: expect.stringContaining("texto no extraíble") },
+			{ type: "text", text: expect.stringContaining("url_navegador") },
+			{ type: "text", text: expect.stringMatching(/8388609 bytes.*8 MiB/) },
 		]);
 	});
 
@@ -259,5 +351,199 @@ describe("leer_recurso", () => {
 		expect(result).toMatchObject({
 			isError: true, content: [{ text: "Error: El ZIP supera el límite de 50 MiB descomprimidos." }],
 		});
+	});
+});
+
+describe("entregas MCP", () => {
+	const datos = { courseid: 1, assignmentid: 17, texto_en_linea: "texto" };
+	const curso = (submissiondrafts = 1) => ({
+		courses: [{ fullname: "Curso", assignments: [{
+			id: 17, name: "Tarea", submissiondrafts, requiresubmissionstatement: 1, submissionstatement: "Acepto",
+		}] }],
+	});
+	const estado = (status: string, timemodified?: number) => ({ lastattempt: { submission: { status, timemodified } } });
+
+	async function preparar(opciones: Record<string, unknown> = {}) {
+		const { result } = await llamar("preparar_entrega", { ...datos, ...opciones });
+		return JSON.parse(result!.content![0].text);
+	}
+
+	async function confirmar(enviar = true) {
+		const { id_entrega } = await preparar({ enviar_para_calificar: enviar, acepto_declaracion: true });
+		const { result } = await llamar("confirmar_entrega", { id_entrega, codigo_totp: "081804" });
+		return result!;
+	}
+
+	it("resume el texto original y envía HTML escapado a Moodle", async () => {
+		simularMoodle(funcion => funcion === "mod_assign_get_assignments" ? curso() : []);
+		const texto_en_linea = "#include <stdio.h>\n\ta & b";
+		const resumen = await preparar({ texto_en_linea, acepto_declaracion: true });
+		expect(resumen.texto_en_linea).toBe(texto_en_linea);
+		await llamar("confirmar_entrega", { id_entrega: resumen.id_entrega, codigo_totp: "081804" });
+		const envio = peticiones.find(p => p.get("wsfunction") === "mod_assign_save_submission")!;
+		expect(envio.get("plugindata[onlinetext_editor][text]")).toBe(
+			"<p>#include &lt;stdio.h&gt;<br>&nbsp;&nbsp;&nbsp;&nbsp;a &amp; b</p>",
+		);
+		expect(envio.get("plugindata[onlinetext_editor][format]")).toBe("1");
+	});
+
+	it("aplica los límites de entrega según los bytes UTF-8", async () => {
+		simularMoodle(() => curso());
+		const subir = vi.spyOn(Moodle.prototype, "uploadDraft").mockResolvedValue(1);
+		const mib = 1024 * 1024;
+		const archivo = (contenido_texto: string) => ({ nombre: "datos.csv", contenido_texto });
+		const enviar = (archivos: ReturnType<typeof archivo>[]) =>
+			llamar("preparar_entrega", { ...datos, acepto_declaracion: true, archivos });
+		const ascii = archivo("a".repeat(8 * mib));
+		const { result } = await enviar([ascii]);
+		expect(JSON.parse(result!.content![0].text).archivos[0].bytes).toBe(8 * mib);
+		for (const archivos of [[archivo("a".repeat(21 * mib))], [archivo("€".repeat(7 * mib))], Array(6).fill(ascii)]) {
+			expect((await enviar(archivos)).result?.isError).toBe(true);
+		}
+		expect(subir).toHaveBeenCalledTimes(1);
+	}, 15000);
+
+	it("exige la declaración para la entrega definitiva e ignora el envío", async () => {
+		simularMoodle(() => curso(0));
+		expect(await preparar()).toMatchObject({ preparada: false, declaracion: "Acepto" });
+		expect(await preparar({ acepto_declaracion: true, enviar_para_calificar: true })).toMatchObject({
+			enviar_para_calificar: false, aviso: expect.stringContaining("Confirmar es la entrega definitiva"),
+		});
+	});
+
+	it.each([
+		{ status: "submitted", segundos: 1, reciente: true },
+		{ status: "draft", segundos: -120, reciente: true },
+		{ status: "submitted", segundos: -121, reciente: false },
+		{ status: "draft", segundos: -121, reciente: false },
+		{ status: "draft", segundos: undefined, reciente: false },
+	])("concilia el guardado con $status y diferencia de $segundos segundos", async ({ status, segundos, reciente }) => {
+		simularMoodle(funcion => {
+			if (funcion === "mod_assign_get_assignments") return curso();
+			if (funcion === "mod_assign_get_submission_status") {
+				return estado(status, segundos === undefined ? undefined : ahora / 1000 + segundos);
+			}
+			throw new Error("Red");
+		});
+		const informe = JSON.parse((await confirmar()).content![0].text);
+		expect(informe.estado_en_moodle).toBe(status);
+		expect(peticiones.map(p => p.get("wsfunction"))).toEqual([
+			"mod_assign_get_assignments", "mod_assign_save_submission", "mod_assign_get_submission_status",
+		]);
+		if (reciente) {
+			expect(informe).toMatchObject({ guardada: true, enviada_para_calificar: status === "submitted" });
+			expect(await confirmaciones.pendiente()).toBeUndefined();
+		} else {
+			expect(informe.incierta).toBe(true);
+			expect(informe).not.toHaveProperty("guardada");
+			expect(informe).not.toHaveProperty("enviada_para_calificar");
+			expect(await confirmaciones.pendiente()).toMatchObject({ estado: "incierta" });
+		}
+	});
+
+	it("permite descartar una primera entrega incierta sin registro en Moodle", async () => {
+		simularMoodle(funcion => {
+			if (funcion === "mod_assign_get_assignments") return curso();
+			if (funcion === "mod_assign_get_submission_status") return { lastattempt: {} };
+			throw new Error("Red");
+		});
+		expect(JSON.parse((await confirmar()).content![0].text)).toMatchObject({ incierta: true, estado_en_moodle: "sin_entrega" });
+		expect(await confirmaciones.pendiente()).toMatchObject({ estado: "incierta" });
+		expect(await preparar({ descartar_incierta: true })).toMatchObject({ estado_incierta: "sin_entrega" });
+		expect(await confirmaciones.pendiente()).toMatchObject({ estado: "lista" });
+	});
+
+	it.each(["submitted", "draft", "fallo"])("concilia el envío tras perder la respuesta con %s", async status => {
+		simularMoodle(funcion => {
+			if (funcion === "mod_assign_get_assignments") return curso();
+			if (funcion === "mod_assign_save_submission") return [];
+			if (funcion === "mod_assign_get_submission_status" && status !== "fallo") return estado(status);
+			throw new Error("Red");
+		});
+		const texto = (await confirmar()).content![0].text;
+		if (status === "fallo") {
+			expect(texto).toContain("incierto");
+			expect(texto).not.toMatch(/borrador|enviada/i);
+			expect(await confirmaciones.pendiente()).toMatchObject({ estado: "incierta" });
+		} else {
+			expect(JSON.parse(texto)).toMatchObject({ guardada: true, enviada_para_calificar: status === "submitted" });
+			expect(await confirmaciones.pendiente()).toBeUndefined();
+		}
+	});
+
+	it.each([{ exception: "rechazo", message: "Denegado" }, [{ message: "Aviso" }]])("libera tras rechazo de guardado %j", async rechazo => {
+		simularMoodle(funcion => funcion === "mod_assign_get_assignments" ? curso() : rechazo);
+		const resultado = await confirmar();
+		expect(resultado.isError).toBe(true);
+		expect(resultado.content![0].text).toContain("No cambió nada");
+		expect(await confirmaciones.pendiente()).toMatchObject({ estado: "lista" });
+	});
+
+	it("conserva la incertidumbre hasta consultar la tarea original y descartar explícitamente", async () => {
+		simularMoodle(funcion => {
+			if (funcion === "mod_assign_get_assignments") return curso();
+			throw new Error("Red");
+		});
+		expect((await confirmar()).content![0].text).toContain("incierto");
+		const previa = await confirmaciones.pendiente();
+		expect(previa?.estado).toBe("incierta");
+		expect((await llamar("preparar_entrega", datos)).result?.isError).toBe(true);
+		const descarte = { ...datos, descartar_incierta: true };
+		await llamar("preparar_entrega", descarte);
+		expect(await confirmaciones.pendiente()).toEqual(previa);
+		simularMoodle((funcion, params) => {
+			if (funcion === "mod_assign_get_assignments") return curso();
+			expect(params.get("assignid")).toBe("17");
+			return estado("submitted");
+		});
+		expect(await preparar(descarte)).toMatchObject({ estado_incierta: "submitted" });
+		expect(await confirmaciones.pendiente()).toMatchObject({ estado: "lista" });
+	});
+
+	it("cierra tras guardar sin envío", async () => {
+		simularMoodle(funcion => {
+			if (funcion === "mod_assign_get_assignments") return curso();
+			if (funcion === "mod_assign_get_submission_status") return estado("draft");
+			return [];
+		});
+		expect(JSON.parse((await confirmar(false)).content![0].text)).toMatchObject({ guardada: true, estado_en_moodle: "draft" });
+		expect(await confirmaciones.pendiente()).toBeUndefined();
+	});
+
+	it.each(["guardada", "enviando", "hecho"] as const)("informa del guardado si falla finalizar con %s", async fase => {
+		simularMoodle(funcion => funcion === "mod_assign_get_assignments" ? curso() : []);
+		const finalizar = confirmaciones.finalizar;
+		vi.spyOn(confirmaciones, "finalizar").mockImplementation(async (id, resultado) => {
+			if (resultado === fase) throw new Error("DO");
+			await finalizar(id, resultado);
+		});
+		const resultado = await confirmar(fase !== "hecho");
+		if (fase !== "hecho") {
+			expect(JSON.parse(resultado.content![0].text).aviso_envio).toContain("No se solicitó");
+			expect(peticiones.map(p => p.get("wsfunction"))).not.toContain("mod_assign_submit_for_grading");
+		}
+		expect(resultado.isError).not.toBe(true);
+		expect(JSON.parse(resultado.content![0].text)).toMatchObject({ guardada: true, aviso_estado_interno: expect.stringContaining("DO") });
+	});
+
+	it.each([true, false])("mantiene la reserva hasta terminar el envío con éxito %s", async exito => {
+		const fases: string[] = [];
+		const finalizar = confirmaciones.finalizar;
+		vi.spyOn(confirmaciones, "finalizar").mockImplementation(async (id, fase) => {
+			fases.push(fase);
+			await finalizar(id, fase);
+		});
+		simularMoodle(funcion => {
+			if (funcion === "mod_assign_get_assignments") return curso();
+			if (funcion === "mod_assign_get_submission_status") return estado(exito ? "submitted" : "draft");
+			if (funcion === "mod_assign_submit_for_grading") {
+				expect(fases).toEqual(["guardada", "enviando"]);
+				return exito ? [] : [{ message: "Rechazo" }];
+			}
+			return [];
+		});
+		expect(JSON.parse((await confirmar()).content![0].text)).toMatchObject({ guardada: true, enviada_para_calificar: exito });
+		expect(fases).toEqual(["guardada", "enviando", "hecho"]);
+		expect(await confirmaciones.pendiente()).toBeUndefined();
 	});
 });

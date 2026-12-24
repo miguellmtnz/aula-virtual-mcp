@@ -787,7 +787,7 @@ export function renderApprovalDialog(request: Request, options: ApprovalDialogOp
 
 // --- Helper Functions ---
 
-async function getApprovedClientsFromCookie(
+export async function getApprovedClientsFromCookie(
 	request: Request,
 	cookieSecret: string,
 ): Promise<string[] | null> {
@@ -807,13 +807,9 @@ async function getApprovedClientsFromCookie(
 	if (parts.length !== 2) return null;
 
 	const [signatureHex, base64Payload] = parts;
-	const payload = atob(base64Payload);
-
-	const isValid = await verifySignature(signatureHex, payload, cookieSecret);
-
-	if (!isValid) return null;
-
 	try {
+		const payload = atob(base64Payload);
+		if (!await verifySignature(signatureHex, payload, cookieSecret)) return null;
 		const approvedClients = JSON.parse(payload);
 		if (
 			!Array.isArray(approvedClients) ||
@@ -823,6 +819,7 @@ async function getApprovedClientsFromCookie(
 		}
 		return approvedClients as string[];
 	} catch (_e) {
+		console.warn("Cookie de clientes aprobados inválida");
 		return null;
 	}
 }

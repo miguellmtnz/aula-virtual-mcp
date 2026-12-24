@@ -1,5 +1,5 @@
-import { extractText } from "unpdf";
-import { describe, expect, it } from "vitest";
+import { extractText, getDocumentProxy } from "unpdf";
+import { describe, expect, it, vi } from "vitest";
 import { clasificarPagina, extraerPdf, obtenerFuentesSinMapa } from "../src/pdf";
 import {
 	cabecera, codigoConViñetas, generarPdf, generarPdfCid, generarPdfConCMapAdobe, generarPdfConCodigoYViñetas,
@@ -7,6 +7,10 @@ import {
 } from "./fixtures/pdf";
 
 const controlesC0 = "\u0000\u0002\u0003";
+vi.mock("unpdf", async (importOriginal) => {
+	const original = await importOriginal<typeof import("unpdf")>();
+	return { ...original, getDocumentProxy: vi.fn(original.getDocumentProxy) };
+});
 const avisoFuente = "[página con texto no extraíble: la fuente no tiene mapa Unicode]";
 
 function clasificar(items: Parameters<typeof clasificarPagina>[0]) {
@@ -49,6 +53,23 @@ describe("clasificarPagina", () => {
 });
 
 describe("extracción por página", () => {
+	it("recorta 305 páginas a 300 y reutiliza la extracción durante una hora", async () => {
+		const bytes = generarPdf(...Array<"vacía">(305).fill("vacía"));
+		let guardada: Response | undefined;
+		const cache = {
+			match: vi.fn(async () => guardada?.clone()),
+			put: vi.fn(async (_clave: string, respuesta: Response) => { guardada = respuesta; }),
+		};
+		vi.mocked(getDocumentProxy).mockClear();
+		const resultado = await extraerPdf(bytes.slice(), cache);
+		expect(resultado.texto).toContain("PDF recortado");
+		expect(resultado.texto.match(/--- Página /g)).toHaveLength(300);
+		expect(guardada?.headers.get("Cache-Control")).toContain("max-age=3600");
+		expect(cache.put.mock.calls[0][0]).toMatch(/^https:\/\/cache.invalid\/pdf\/[a-f0-9]{64}$/);
+		expect(await extraerPdf(bytes, cache)).toEqual(resultado);
+		expect(getDocumentProxy).toHaveBeenCalledTimes(1);
+	});
+
 	it("reproduce los códigos C0 e imprimibles de una fuente Type 3 Custom sin ToUnicode", async () => {
 		const { text } = await extractText(generarPdf("con mapa", "sin mapa", "solo códigos imprimibles"));
 		expect(text[0]).toBe(textoCorrecto);

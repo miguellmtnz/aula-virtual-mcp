@@ -12,14 +12,20 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 |---|---|---|
 | `listar_asignaturas` | lectura | Cursos en los que estoy matriculado |
 | `temario` | lectura | Secciones, actividades y archivos de un curso |
-| `leer_recurso` | lectura | Texto de un archivo del aula: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), texto, HTML y código. Detecta el formato por la firma de bytes. En PDF, las páginas cuyas fuentes Type 3 no tienen mapa Unicode se marcan con un aviso (con la `url_navegador`) en lugar de devolver texto basura; los binarios (`.pkt`, vídeo, imágenes…) devuelven metadatos y `url_navegador`. Solo `pluginfile.php` del propio Moodle, máx. 25 MiB, con límites contra zip bombs y XML sin DTD |
+| `leer_recurso` | lectura | Texto de un archivo del aula: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), texto, HTML y código. Detecta el formato por la firma de bytes. En PDF, las páginas cuyas fuentes Type 3 no tienen mapa Unicode se marcan con un aviso (con la `url_navegador`) en lugar de devolver texto basura, y el PDF original (hasta 8 MiB) se adjunta como recurso para que el cliente lo lea como documento (`adjuntar_pdf`: `auto`, `siempre`, `nunca`). Se procesan hasta 300 páginas; los binarios (`.pkt`, vídeo, imágenes…) devuelven metadatos y `url_navegador`. Solo `pluginfile.php` del propio Moodle, máx. 25 MiB, con límites contra zip bombs y XML sin DTD |
 | `leer_pagina` | lectura | Contenido de una actividad de tipo página |
-| `avisos` | lectura | Últimos mensajes de foros |
+| `avisos` | lectura | Últimos mensajes de los foros de avisos (o de todos con `solo_avisos=false`), por fecha de creación descendente |
 | `tareas_pendientes` | lectura | Eventos con fecha del calendario; en tareas devuelve `cmid` y `assignmentid` |
 | `estado_tarea` | lectura | Por `assignmentid` o `cmid`: enunciado y adjuntos, fechas, estado, nota, comentarios y archivos de corrección del profesor, y lo entregado. Cada archivo incluye `url_navegador` (sin token) |
 | `calificaciones` | lectura | Libro de calificaciones de una asignatura: nota, porcentaje, rango y comentario por elemento |
 | `preparar_entrega` | escritura (borrador) | Sube archivos al área de borradores y guarda **una** entrega pendiente (15 min). No entrega nada |
 | `confirmar_entrega` | escritura | Entrega lo preparado. Exige un código TOTP de 6 dígitos |
+
+### Flujo de entregas
+
+1. `preparar_entrega` sube los archivos o el texto en línea (que se escapa como HTML) y devuelve el resumen completo. Si la tarea exige declaración, la devuelve y requiere `acepto_declaracion=true`, también en tareas sin borrador, donde confirmar ya es la entrega definitiva.
+2. `confirmar_entrega` verifica el TOTP y avanza por estados persistidos (`guardando`, `guardada`, `enviando`). La reserva no se libera hasta terminar. Tras 5 códigos erróneos se bloquea 15 minutos, y el bloqueo se duplica en cada repetición (máximo 24 h).
+3. Si Moodle no confirma el resultado, el servidor lo concilia con `mod_assign_get_submission_status` y nunca afirma «borrador» o «enviada» sin una respuesta explícita. Si sigue siendo incierto, bloquea nuevas preparaciones hasta que el usuario autorice `descartar_incierta=true`.
 
 ## Seguridad
 

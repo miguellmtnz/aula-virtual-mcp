@@ -1,12 +1,14 @@
 import { env } from "cloudflare:workers";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
-import { McpServer } from "@modelcontextprotocol/server";
+import { McpServer, type CallToolResult } from "@modelcontextprotocol/server";
+import { Buffer } from "node:buffer";
 import { createMcpHandler, getMcpAuthContext } from "agents/mcp/server";
 import { z } from "zod";
 import { detectarFormato, extraerOffice, FormatoError } from "./formatos";
 import { GitHubHandler } from "./github-handler";
-import type { Pendiente } from "./confirmaciones";
+import { ConflictoEntrega, comprobarPreparacion, type Pendiente, type Resultado } from "./entregas";
 import { fecha, htmlToText, Moodle, MoodleError, MoodleRechazo } from "./moodle";
+import { longitudUtf8, textoPlanoAHtml } from "./texto";
 import { extraerPdf } from "./pdf";
 import {
 	resolverTarea,
@@ -21,6 +23,7 @@ import {
 import type { Props } from "./utils";
 
 const MAX_DESCARGA = 25 * 1024 * 1024;
+const MAX_PDF_ADJUNTO = 8 * 1024 * 1024;
 const MAX_CHARS = 60_000;
 const TTL_ENTREGA = 15 * 60;
 const MAX_ARCHIVOS = 20;
@@ -46,12 +49,12 @@ function paginar(t: string, offset: number) {
 }
 
 // Errores de Moodle se devuelven a Claude como resultado de error, no se silencian.
-function seguro<A>(fn: (a: A) => Promise<ReturnType<typeof texto>>) {
+function seguro<A>(fn: (a: A) => Promise<CallToolResult>) {
 	return async (a: A) => {
 		try {
 			return await fn(a);
 		} catch (e) {
-			if (e instanceof MoodleError || e instanceof FormatoError) return { ...texto(`Error: ${e.message}`), isError: true };
+			if (e instanceof MoodleError || e instanceof FormatoError || e instanceof ConflictoEntrega) return { ...texto(`Error: ${e.message}`), isError: true };
 			throw e;
 		}
 	};
@@ -61,6 +64,59 @@ let userIdCache: number | null = null;
 async function miUserId(m: Moodle): Promise<number> {
 	if (userIdCache === null) userIdCache = (await m.call("core_webservice_get_site_info")).userid;
 	return userIdCache!;
+}
+
+async function consultarEstado(m: Moodle, assignmentid: number) {
+	const respuesta = await m.call("mod_assign_get_submission_status", { assignid: assignmentid });
+	const intento = respuesta?.lastattempt;
+	if (intento && typeof intento === "object" && !Array.isArray(intento) && intento.submission === undefined) {
+		return { estado_en_moodle: "sin_entrega", modificada: null, timemodified: null };
+	}
+	const entrega = intento?.submission;
+	if (typeof entrega?.status !== "string" || !entrega.status) throw new MoodleError("Moodle no devolvió el estado de la entrega");
+	const timemodified = Number.isFinite(entrega.timemodified) ? Number(entrega.timemodified) : null;
+	return { estado_en_moodle: entrega.status as string, modificada: fecha(timemodified ?? 0), timemodified };
+}
+
+async function aplicarEntrega(llamar: () => Promise<unknown>) {
+	try {
+		const avisos = await llamar();
+		if (!Array.isArray(avisos)) return new MoodleError("Respuesta inesperada de Moodle");
+		if (avisos.length) return new MoodleRechazo(avisos.map(a => a?.message).join(", "));
+		return null;
+	} catch (e) {
+		return e instanceof Error ? e : new MoodleError(String(e));
+	}
+}
+
+function detalleError(error: unknown) {
+	if (error instanceof MoodleRechazo) return "rechazo de Moodle";
+	if (error instanceof SyntaxError) return "JSON inválido";
+	if (error instanceof MoodleError) return error.message.match(/HTTP [0-9]{3}/)?.[0] ?? "respuesta inesperada de Moodle";
+	return "fallo de comunicación";
+}
+
+async function conciliar(m: Moodle, p: Pendiente, informe: Record<string, unknown>, error: Error) {
+	try {
+		const { timemodified, ...estado } = await consultarEstado(m, p.assignmentid);
+		Object.assign(informe, estado);
+		const reciente = timemodified !== null && p.avance !== undefined && timemodified * 1000 >= p.avance - 120_000;
+		const reconocida = estado.estado_en_moodle === "submitted" || estado.estado_en_moodle === "draft";
+		if (reconocida && (informe.guardada || reciente)) {
+			informe.aviso_moodle = detalleError(error);
+			informe.guardada = true;
+			informe.enviada_para_calificar = estado.estado_en_moodle === "submitted";
+			return;
+		}
+		if (reconocida) {
+			informe.aviso_conciliacion = "La fecha de Moodle no permite atribuir la entrega observada a este intento.";
+		}
+	} catch (e) {
+		informe.aviso_consulta = `Falló la consulta de estado a Moodle (${detalleError(e)})`;
+	}
+	informe.aviso_moodle = "Moodle no confirmó el resultado de la operación. " + detalleError(error);
+	informe.incierta = true;
+	informe.resultado = "Resultado incierto. Consulta estado_tarea antes de repetir";
 }
 
 function createServer() {
@@ -118,11 +174,16 @@ function createServer() {
 		"leer_recurso",
 		{
 			description:
-				"Descarga un archivo del aula virtual (fileurl de temario) y devuelve su texto. Soporta PDF, DOCX, PPTX, XLSX y texto plano/HTML/código. Para textos largos usa offset.",
-			inputSchema: z.object({ fileurl: z.string().url(), offset: z.number().int().min(0).default(0) }),
+				"Descarga un archivo del aula virtual (fileurl de temario) y devuelve su texto. Soporta PDF, DOCX, PPTX, XLSX y texto plano/HTML/código. Para textos largos usa offset. En la primera respuesta puede adjuntar el PDF original de hasta 8 MiB.",
+			inputSchema: z.object({
+				fileurl: z.string().url(),
+				offset: z.number().int().min(0).default(0),
+				adjuntar_pdf: z.enum(["auto", "siempre", "nunca"]).default("auto")
+					.describe("auto adjunta el PDF si hay páginas sin texto extraíble o con extracción parcial. siempre adjunta cualquier PDF dentro del límite. nunca omite el adjunto."),
+			}),
 			annotations: ro,
 		},
-		seguro(async ({ fileurl, offset }) => {
+		seguro(async ({ fileurl, offset, adjuntar_pdf }) => {
 			const { bytes, mime, urlNavegador } = await m.download(fileurl, MAX_DESCARGA);
 			const segmento = new URL(urlNavegador).pathname.split("/").pop() ?? "";
 			let nombre = segmento;
@@ -133,9 +194,25 @@ function createServer() {
 			}
 			const formato = detectarFormato(bytes, mime, nombre);
 			if (formato.tipo === "pdf") {
-				const pdf = await extraerPdf(bytes);
-				const resultado = paginar(pdf.texto, offset);
+				const puedeAdjuntar = offset === 0 && adjuntar_pdf !== "nunca";
+				const tamaño = bytes.byteLength;
+				// pdf.js puede transferir el búfer durante la extracción.
+				const pdf = await extraerPdf(puedeAdjuntar && tamaño <= MAX_PDF_ADJUNTO ? bytes.slice() : bytes);
+				const resultado: CallToolResult = paginar(pdf.texto, offset);
 				if (pdf.tienePaginasIlegibles) resultado.content.push(...json({ url_navegador: urlNavegador }).content);
+				if (puedeAdjuntar && (adjuntar_pdf === "siempre" || pdf.tienePaginasIlegibles)) {
+					if (tamaño > MAX_PDF_ADJUNTO) {
+						resultado.content.push({
+							type: "text",
+							text: `PDF sin adjuntar. El tamaño de ${tamaño} bytes supera el límite de 8 MiB (${MAX_PDF_ADJUNTO} bytes).`,
+						});
+					} else {
+						resultado.content.push({
+							type: "resource",
+							resource: { uri: urlNavegador, mimeType: "application/pdf", blob: Buffer.from(bytes).toString("base64") },
+						});
+					}
+				}
 				return resultado;
 			}
 			if (formato.tipo === "texto") {
@@ -179,7 +256,11 @@ function createServer() {
 			const sel = foros.filter((f) => !solo_avisos || f.type === "news");
 			const out = [];
 			for (const f of sel) {
-				const r: any = await m.call("mod_forum_get_forum_discussions", { forumid: f.id, page: 0, perpage: cantidad });
+				// Moodle 5.2 admite SORTORDER_CREATED_DESC = 3 en mod_forum\local\vaults\discussion_list.
+				// Ampliamos la página porque los fijados pueden ocupar los primeros puestos.
+				const r: any = await m.call("mod_forum_get_forum_discussions", {
+					forumid: f.id, sortorder: 3, page: 0, perpage: Math.min(50, cantidad * 3),
+				});
 				for (const d of r.discussions ?? []) {
 					out.push({
 						foro: f.name,
@@ -248,8 +329,11 @@ function createServer() {
 					});
 					nombreCalificador = perfiles.find((perfil) => perfil.id === calificador)?.fullname;
 				} catch (e) {
-					// Moodle puede restringir el acceso al perfil aunque permita leer la corrección.
-					if (!(e instanceof MoodleError)) throw e;
+					if (e instanceof MoodleRechazo && ["nopermissions", "accessexception", "requireloginerror"].includes(e.errorcode ?? "")) {
+						console.warn("Acceso denegado al perfil del calificador", e.errorcode);
+					} else {
+						nombreCalificador = `no disponible (${detalleError(e)})`;
+					}
 				}
 			}
 			return json(transformarEstado(tarea, estado, redactar, nombreCalificador));
@@ -276,6 +360,7 @@ function createServer() {
 			description:
 				"PASO 1 de 2 de una entrega. Sube los archivos a un borrador temporal y devuelve un resumen y un id_entrega. NO entrega nada. " +
 				"Solo existe una entrega preparada a la vez: preparar otra sustituye a la anterior. " +
+				"Si hay una entrega de resultado incierto, pide autorización expresa al usuario antes de usar descartar_incierta. " +
 				"Muestra al usuario el resumen COMPLETO (incluida la declaración, si la hay); si está conforme, pídele el código de su app de autenticación para confirmar_entrega. " +
 				"Cada archivo: contenido_texto (archivos de texto) o contenido_base64 (binarios).",
 			inputSchema: z.object({
@@ -293,6 +378,7 @@ function createServer() {
 					.default([]),
 				texto_en_linea: z.string().max(MAX_TEXTO).optional(),
 				enviar_para_calificar: z.boolean().default(false).describe("Si la tarea exige pulsar 'Enviar', marcar como enviada (no se podrá editar después)."),
+				descartar_incierta: z.boolean().default(false).describe("Consulta Moodle y descarta la pendiente de resultado incierto solo con autorización expresa del usuario."),
 				acepto_declaracion: z
 					.boolean()
 					.default(false)
@@ -300,14 +386,15 @@ function createServer() {
 			}),
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 		},
-		seguro(async ({ courseid, assignmentid, archivos, texto_en_linea, enviar_para_calificar, acepto_declaracion }) => {
+		seguro(async ({ courseid, assignmentid, archivos, texto_en_linea, enviar_para_calificar, acepto_declaracion, descartar_incierta }) => {
 			if (!archivos.length && !texto_en_linea) throw new MoodleError("Nada que entregar: indica archivos o texto_en_linea");
 			const r: any = await m.call("mod_assign_get_assignments", { courseids: [courseid] });
 			const curso = (r.courses ?? [])[0];
 			const a = (curso?.assignments ?? []).find((x: any) => x.id === assignmentid);
 			if (!a) throw new MoodleError(`No hay tarea ${assignmentid} en el curso ${courseid}`);
 
-			const requiereDeclaracion = enviar_para_calificar && !!a.requiresubmissionstatement;
+			const definitiva = Number(a.submissiondrafts) === 0;
+			const requiereDeclaracion = Number(a.requiresubmissionstatement) === 1 && (enviar_para_calificar || definitiva);
 			const declaracion = requiereDeclaracion
 				? htmlToText(a.submissionstatement) || "(Moodle no devuelve el texto por la API: consúltalo en la web de la tarea antes de aceptar)"
 				: null;
@@ -326,9 +413,14 @@ function createServer() {
 					throw new MoodleError(`${f.nombre}: indica exactamente uno de contenido_texto o contenido_base64`);
 				}
 				if (/[\/\\]/.test(f.nombre)) throw new MoodleError(`${f.nombre}: el nombre no puede contener rutas`);
-				const aprox = f.contenido_texto !== undefined ? f.contenido_texto.length * 3 : Math.floor((f.contenido_base64!.length * 3) / 4);
-				if (aprox > MAX_ARCHIVO) throw new MoodleError(`${f.nombre}: supera ${MAX_ARCHIVO / 1048576} MiB`);
-				total += aprox;
+				if (f.contenido_texto !== undefined && f.contenido_texto.length > MAX_ARCHIVO) {
+					throw new MoodleError(`${f.nombre}: supera ${MAX_ARCHIVO / 1048576} MiB`);
+				}
+				const tamano = f.contenido_texto !== undefined
+					? longitudUtf8(f.contenido_texto)
+					: Math.floor((f.contenido_base64!.length * 3) / 4);
+				if (tamano > MAX_ARCHIVO) throw new MoodleError(`${f.nombre}: supera ${MAX_ARCHIVO / 1048576} MiB`);
+				total += tamano;
 				if (total > MAX_TOTAL) throw new MoodleError(`El total supera ${MAX_TOTAL / 1048576} MiB`);
 			}
 			const bin = archivos.map((f) => {
@@ -347,6 +439,13 @@ function createServer() {
 			const resumenArchivos = await Promise.all(
 				bin.map(async (b) => ({ nombre: b.name, bytes: b.bytes.byteLength, sha256: await sha256(b.bytes) })),
 			);
+			const c = confirmaciones();
+			const previa = await c.pendiente();
+			const consultada = descartar_incierta && previa?.estado === "incierta" ? previa.id : undefined;
+			comprobarPreparacion(previa, consultada);
+			const estado_incierta = consultada && previa
+				? (await consultarEstado(m, previa.assignmentid)).estado_en_moodle
+				: undefined;
 			const itemid = bin.length ? await m.uploadDraft(bin) : null;
 
 			const p: Pendiente = {
@@ -358,10 +457,10 @@ function createServer() {
 				curso: curso.fullname,
 				itemid,
 				texto: texto_en_linea ?? null,
-				enviar_para_calificar,
+				enviar_para_calificar: enviar_para_calificar && !definitiva,
 				acepta_declaracion: requiereDeclaracion,
 			};
-			const { sustituida } = await confirmaciones().preparar(p);
+			const { sustituida } = await c.preparar(p, consultada);
 			return json({
 				id_entrega: p.id,
 				caduca_en_minutos: TTL_ENTREGA / 60,
@@ -370,10 +469,13 @@ function createServer() {
 				vence: fecha(a.duedate),
 				archivos: resumenArchivos,
 				texto_en_linea: p.texto,
-				enviar_para_calificar,
+				enviar_para_calificar: p.enviar_para_calificar,
+				estado_incierta,
 				declaracion_aceptada: declaracion,
 				sustituye_a_preparacion_anterior: sustituida,
-				aviso: "Al confirmar, esto REEMPLAZA tu entrega actual en esta tarea. Nada se ha entregado todavía.",
+				aviso: definitiva
+					? "Confirmar es la entrega definitiva. Se ignora enviar_para_calificar. Reemplazará tu entrega actual."
+					: "Al confirmar, esto REEMPLAZA tu entrega actual en esta tarea. Nada se ha entregado todavía.",
 			});
 		}),
 	);
@@ -393,52 +495,62 @@ function createServer() {
 		seguro(async ({ id_entrega, codigo_totp }) => {
 			const c = confirmaciones();
 			const res = await c.reservar(id_entrega, codigo_totp.trim(), env.TOTP_SECRET);
-			if (!res.ok) throw new MoodleError(`${res.motivo}. No se ha entregado nada.`);
+			if (!res.ok) throw new MoodleError(res.motivo);
 			const p = res.p;
 
-			// 1) Guardar. Si Moodle lo rechaza explícitamente no ha cambiado nada: se libera para reintentar.
-			const plugindata: Record<string, any> = {};
-			if (p.itemid !== null) plugindata.files_filemanager = p.itemid;
-			if (p.texto !== null) plugindata.onlinetext_editor = { text: p.texto, format: 1, itemid: 0 };
-			let w: any[];
-			try {
-				w = await m.call("mod_assign_save_submission", { assignmentid: p.assignmentid, plugindata });
-			} catch (e) {
-				const rechazo = e instanceof MoodleRechazo;
-				await c.finalizar(p.id, rechazo ? "liberar" : "incierta");
-				throw new MoodleError(
-					rechazo
-						? `Moodle rechazó el guardado; tu entrega NO ha cambiado. Puedes reintentar con un código nuevo. (${(e as Error).message})`
-						: `Resultado desconocido al guardar: comprueba con estado_tarea si la entrega cambió antes de repetir. (${(e as Error).message})`,
-				);
-			}
-			if (Array.isArray(w) && w.length) {
-				await c.finalizar(p.id, "liberar");
-				throw new MoodleError(`Moodle rechazó la entrega; NO ha cambiado nada: ${w.map((x) => x.message).join("; ")}`);
-			}
-
-			// 2) A partir de aquí la entrega YA está guardada: cualquier error se informa como tal.
-			await c.finalizar(p.id, "hecho");
-			const informe: Record<string, unknown> = { tarea: p.nombre, asignatura: p.curso, guardada: true };
-			if (p.enviar_para_calificar) {
+			const informe: Record<string, unknown> = { tarea: p.nombre, asignatura: p.curso };
+			async function avanzar(resultado: Resultado) {
 				try {
-					const w2: any[] = await m.call("mod_assign_submit_for_grading", {
-						assignmentid: p.assignmentid,
-						acceptsubmissionstatement: p.acepta_declaracion,
-					});
-					informe.enviada_para_calificar = !(Array.isArray(w2) && w2.length);
-					if (!informe.enviada_para_calificar) informe.error_envio = w2.map((x) => x.message).join("; ");
+					await c.finalizar(p.id, resultado);
+					return true;
 				} catch (e) {
-					informe.enviada_para_calificar = false;
-					informe.error_envio = `${(e as Error).message}. La entrega quedó GUARDADA como borrador.`;
+					if (p.enviar_para_calificar && (resultado === "guardada" || resultado === "enviando")) {
+						informe.aviso_envio = "No se solicitó el envío para calificar.";
+					}
+					informe.aviso_estado_interno = `No se pudo registrar ${resultado}. ${String(e)}`;
+					return false;
 				}
 			}
+
+			const plugindata: Record<string, any> = {};
+			if (p.itemid !== null) plugindata.files_filemanager = p.itemid;
+			if (p.texto !== null) plugindata.onlinetext_editor = { text: textoPlanoAHtml(p.texto), format: 1, itemid: 0 };
+			const guardar = await aplicarEntrega(() => m.call("mod_assign_save_submission", { assignmentid: p.assignmentid, plugindata }));
+			if (guardar instanceof MoodleRechazo) {
+				await avanzar("liberar");
+				return { ...json({ ...informe, error: `Moodle rechazó el guardado. No cambió nada. ${guardar.message}` }), isError: true };
+			}
+			if (guardar) {
+				await conciliar(m, p, informe, guardar);
+				await avanzar(informe.incierta ? "incierta" : "hecho");
+				return json(informe);
+			}
+
+			informe.guardada = true;
+			if (!(await avanzar("guardada"))) return json(informe);
+			if (p.enviar_para_calificar) {
+				if (!(await avanzar("enviando"))) return json(informe);
+				const envio = await aplicarEntrega(() => m.call("mod_assign_submit_for_grading", {
+					assignmentid: p.assignmentid,
+					acceptsubmissionstatement: p.acepta_declaracion,
+				}));
+				if (envio instanceof MoodleRechazo) {
+					informe.enviada_para_calificar = false;
+					informe.error_envio = `Moodle rechazó el envío. El envío no cambió nada. ${envio.message}`;
+				} else if (envio) {
+					await conciliar(m, p, informe, envio);
+					await avanzar(informe.incierta ? "incierta" : "hecho");
+					return json(informe);
+				} else {
+					informe.enviada_para_calificar = true;
+				}
+			}
+			await avanzar("hecho");
 			try {
-				const st: any = await m.call("mod_assign_get_submission_status", { assignid: p.assignmentid });
-				informe.estado_en_moodle = st.lastattempt?.submission?.status;
-				informe.modificada = fecha(st.lastattempt?.submission?.timemodified);
+				const { estado_en_moodle, modificada } = await consultarEstado(m, p.assignmentid);
+				Object.assign(informe, { estado_en_moodle, modificada });
 			} catch (e) {
-				informe.estado_en_moodle = `no se pudo consultar (${(e as Error).message}); la entrega SÍ se guardó`;
+				informe.aviso_consulta = String(e);
 			}
 			return json(informe);
 		}),

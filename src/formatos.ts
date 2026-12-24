@@ -22,7 +22,8 @@ const mimeBinario: Readonly<Record<string, string>> = {
 
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 const nombresUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const mimeTextual = /^(text\/|application\/(?:[\w.-]+\+)?(?:json|xml|javascript)$)/;
+const mimeTextual = /^(text\/|application\/(?:[\w.-]+\+)?(?:json|xml|javascript)(?:\s*;|$))/;
+const extensionTextual = /^(txt|c|h|cpp|java|py|js|ts|csv|md|tex|m|sql|sh|xml|json|html|htm|css)$/;
 type Entrada = { metodo: number; flags: number; inicio: number; comprimido: number; tamano: number };
 type DirectorioZip = { inicio: number; fin: number; cantidad: number };
 type ArchivoOffice = { tipo: "docx" | "xlsx" | "pptx"; mime: string; zip: Zip };
@@ -30,7 +31,7 @@ type Formato =
 	| ArchivoOffice
 	| { tipo: "pdf"; mime: string }
 	| { tipo: "binario"; mime: string }
-	| { tipo: "texto"; mime: string; texto: string };
+	| { tipo: "texto"; mime: string; texto: string; codificacion?: "windows-1252" };
 
 function zipInvalido(): never {
 	throw new FormatoError("Archivo ZIP inválido o con un formato de compresión no admitido.");
@@ -202,15 +203,21 @@ export function detectarFormato(bytes: Uint8Array, mime: string, nombre: string)
 	if (detectado || /^(image|audio|video)\//.test(mime)) {
 		return { tipo: "binario", mime: detectado ?? mime };
 	}
+	const mimeTexto = mimeTextual.test(mime)
+		? mime
+		: /\.html?$/i.test(nombre) ? "text/html" : "text/plain";
+	const utf16 = firma(bytes, "\xff\xfe") ? "utf-16le" : firma(bytes, "\xfe\xff") ? "utf-16be" : undefined;
+	if (utf16) {
+		return { tipo: "texto", mime: mimeTexto, texto: new TextDecoder(utf16).decode(bytes) };
+	}
 	if (!bytes.includes(0)) {
 		try {
-			const texto = utf8.decode(bytes);
-			const mimeTexto = mimeTextual.test(mime)
-				? mime
-				: /\.html?$/i.test(nombre) ? "text/html" : "text/plain";
-			return { tipo: "texto", mime: mimeTexto, texto };
+			return { tipo: "texto", mime: mimeTexto, texto: utf8.decode(bytes) };
 		} catch {
-			// Una secuencia UTF-8 inválida se trata como binario incluso con un MIME textual.
+			if (mimeTextual.test(mime) || extensionTextual.test(extension)) {
+				const texto = new TextDecoder("windows-1252").decode(bytes);
+				return { tipo: "texto", mime: mimeTexto, texto, codificacion: "windows-1252" };
+			}
 		}
 	}
 	return { tipo: "binario", mime: mime && !mimeTextual.test(mime) ? mime : "application/octet-stream" };
