@@ -2,7 +2,12 @@
 
 Servidor MCP remoto (Cloudflare Workers) que da a Claude acceso al Aula Virtual de la UPCT (Moodle) de **un único usuario**, mediante la API REST oficial del servicio `moodle_mobile_app`.
 
-> **Proyecto personal y no oficial.** No está afiliado, respaldado ni revisado por la Universidad Politécnica de Cartagena. Úsalo bajo tu responsabilidad y revisa antes la normativa de tu universidad: en la UPCT, el *Reglamento de uso del Aula Virtual* y la *Normativa de seguridad y uso de los recursos informáticos* (art. 10, servicios en la nube y datos de terceros). No redistribuyas material docente ni datos de otros usuarios obtenidos con esta herramienta.
+> **Proyecto personal y no oficial.** No está afiliado, respaldado ni revisado por la Universidad Politécnica de Cartagena. Úsalo bajo tu responsabilidad y revisa antes la normativa de tu universidad. En la UPCT (ambas aprobadas por el Consejo de Gobierno el 17/12/2020):
+>
+> - *Reglamento de uso del Aula Virtual UPCT*, art. 7.4: prohíbe la captación, distribución o divulgación de la información a la que se accede en el Aula Virtual, en especial los datos personales de otros usuarios y el material docente. Su art. 10.3 establece que subir un trabajo equivale a declarar que es original y propio.
+> - *Normativa de seguridad y uso de los recursos informáticos*, art. 10 («Uso de servicios en la nube, no titularidad de la UPCT»): el 10.3 prohíbe alojar información confidencial de la UPCT en nubes no ofrecidas por la institución sin autorización del Comité de Seguridad TIC, y el 10.4 prohíbe usar aplicaciones en la nube para tratar datos de terceras personas.
+>
+> Esta herramienta hace pasar contenido del aula por Cloudflare y por el cliente MCP (ver *Tratamiento de datos*). Los avisos, foros y nombres de calificadores son datos de terceros: con `REDACTAR_NOMBRES=1` se ocultan los autores, pero los nombres que aparezcan dentro de los textos siguen pasando. No redistribuyas material docente ni datos de otros usuarios obtenidos con esta herramienta.
 
 Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `MOODLE_URL`.
 
@@ -69,7 +74,7 @@ Al usarlo, el contenido del aula pasa por terceros. Valóralo antes de desplegar
 - El servidor no guarda los archivos del aula: los descarga, extrae el texto y lo devuelve en la misma petición. La excepción es el texto extraído de un PDF, que se guarda **1 h** en la Cache API de Cloudflare (la clave es el SHA-256 del contenido) para no repetir la extracción al paginar con `offset`.
 - La observabilidad de Workers y la subida de source maps están **desactivadas** por defecto. Los logs no incluyen tokens, cuerpos OAuth ni nombres de usuario.
 - Los avisos y foros pueden contener datos personales de terceros (profesorado y estudiantes). `REDACTAR_NOMBRES=1` oculta los autores, pero no los nombres que aparezcan dentro del texto.
-- La normativa de tu universidad puede restringir el tratamiento de esos datos en servicios en la nube no institucionales. En la UPCT, ver el art. 10 de la *Normativa de seguridad y uso de los recursos informáticos*.
+- En la UPCT, el art. 10.4 de la *Normativa de seguridad y uso de los recursos informáticos* prohíbe tratar datos de terceras personas con aplicaciones en la nube no institucionales, y el art. 7.4 del *Reglamento de uso del Aula Virtual* prohíbe divulgar los datos personales de otros usuarios. Si no quieres que esos datos salgan del aula, no uses `avisos` sobre foros con mensajes de terceros.
 
 ## Puesta en marcha
 
