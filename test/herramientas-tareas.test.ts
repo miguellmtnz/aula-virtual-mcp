@@ -27,7 +27,7 @@ const confirmaciones = {
 	finalizar: (id: string, resultado: entregas.Resultado) => entregas.finalizar(almacen, ahora, id, resultado),
 };
 
-const { configuracion } = vi.hoisted(() => ({ configuracion: { redactar: "1", github: "123" as string | undefined } }));
+const { configuracion } = vi.hoisted(() => ({ configuracion: { redactar: "1" } }));
 vi.mock("cloudflare:workers", () => ({
 	env: {
 		CONFIRMACIONES: { idFromName: () => "unico", get: () => confirmaciones },
@@ -43,7 +43,7 @@ vi.mock("cloudflare:workers", () => ({
 }));
 vi.mock("agents/mcp/server", () => ({
 	createMcpHandler: capturarServidor,
-	getMcpAuthContext: () => ({ props: { id: configuracion.github, login: "usuario-sintetico" } }),
+	getMcpAuthContext: vi.fn(() => ({ props: { id: "123", login: "usuario-sintetico" } })),
 }));
 vi.mock("@cloudflare/workers-oauth-provider", () => ({ default: class {} }));
 vi.mock("../src/github-handler", () => ({ GitHubHandler: {} }));
@@ -103,15 +103,30 @@ afterEach(async () => {
 	await servidor?.close();
 });
 
-it.each([undefined, "456"])("devuelve un servidor vacío con id %s", async github => {
-	configuracion.github = github;
-	try {
-		const registrar = vi.spyOn(McpServer.prototype, "registerTool");
-		await iniciarServidor();
-		expect(registrar).not.toHaveBeenCalled();
-	} finally {
-		configuracion.github = "123";
-	}
+it.each([
+	{ login: "usuario-sintetico" },
+	{ id: "456", login: "usuario-sintetico" },
+	{ id: "123", login: "otro-usuario" },
+])("solo ofrece reautorizar_conector con props %j", async props => {
+	const { getMcpAuthContext } = await import("agents/mcp/server");
+	vi.mocked(getMcpAuthContext).mockReturnValueOnce({ props } as ReturnType<typeof getMcpAuthContext>);
+	await servidor.close();
+	await iniciarServidor();
+	expect((await solicitar("tools/list")).result?.tools).toEqual([
+		expect.objectContaining({ name: "reautorizar_conector", annotations: expect.objectContaining({ readOnlyHint: true }) }),
+	]);
+	expect((await llamar("reautorizar_conector", {})).result).toEqual({
+		isError: true,
+		content: [{ type: "text", text: "El token de este conector es antiguo o no corresponde al usuario autorizado. Desconecta y vuelve a conectar el conector en claude.ai (Settings → Connectors) para autorizar de nuevo con GitHub." }],
+	});
+});
+
+it("mantiene el servidor vacío sin props", async () => {
+	const { getMcpAuthContext } = await import("agents/mcp/server");
+	vi.mocked(getMcpAuthContext).mockReturnValueOnce(undefined);
+	await servidor.close();
+	await iniciarServidor();
+	expect((await solicitar("tools/list")).result?.tools ?? []).toEqual([]);
 });
 
 describe("herramientas MCP de tareas", () => {

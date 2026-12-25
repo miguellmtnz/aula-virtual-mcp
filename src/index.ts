@@ -184,7 +184,20 @@ function createServer() {
 	const server = new McpServer({ name: "Aula Virtual UPCT", version: "1.0.0" });
 	const props = getMcpAuthContext()?.props as (Props & { id: string }) | undefined;
 	// Defensa en profundidad: el callback OAuth ya rechaza a otros usuarios.
-	if (!props || String(props.id) !== env.ALLOWED_GITHUB_ID || props.login.toLowerCase() !== env.ALLOWED_GITHUB_LOGIN.toLowerCase()) return server;
+	if (!props) return server;
+	const ro = { readOnlyHint: true, openWorldHint: false };
+	if (String(props.id) !== env.ALLOWED_GITHUB_ID || typeof props.login !== "string" ||
+		props.login.toLowerCase() !== env.ALLOWED_GITHUB_LOGIN.toLowerCase()) {
+		server.registerTool(
+			"reautorizar_conector",
+			{ description: "Explica cómo volver a autorizar el conector con GitHub.", annotations: ro },
+			async () => ({
+				...texto("El token de este conector es antiguo o no corresponde al usuario autorizado. Desconecta y vuelve a conectar el conector en claude.ai (Settings → Connectors) para autorizar de nuevo con GitHub."),
+				isError: true,
+			}),
+		);
+		return server;
+	}
 
 	const m = new Moodle(env.MOODLE_URL, env.MOODLE_TOKEN);
 	// Un fileurl inesperado no debe tumbar todo el temario: se conserva tal cual.
@@ -197,8 +210,6 @@ function createServer() {
 		}
 	};
 	const redactar = (env.REDACTAR_NOMBRES as string) === "1";
-	const ro = { readOnlyHint: true, openWorldHint: false };
-
 	server.registerTool(
 		"listar_asignaturas",
 		{ description: "Lista las asignaturas en las que estoy matriculado en el Aula Virtual UPCT, con su id.", annotations: ro },

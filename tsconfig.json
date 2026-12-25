@@ -16,6 +16,7 @@
 		/* Specify type package names to be included without being referenced in a source file. */
 		"types": [
 			"./worker-configuration.d.ts",
+			"@cloudflare/vitest-pool-workers/types",
 			"node"
 		],
 		/* Enable importing .json files */

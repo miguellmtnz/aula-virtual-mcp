@@ -6,6 +6,8 @@ Servidor MCP remoto (Cloudflare Workers) que da a Claude acceso al Aula Virtual 
 
 Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `MOODLE_URL`.
 
+Si el token es antiguo o pertenece a otro usuario, el conector solo ofrece `reautorizar_conector`, que explica cómo volver a autorizarlo.
+
 ## Herramientas
 
 | Herramienta | Tipo | Descripción |
@@ -39,6 +41,14 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 - **Fallos parciales:** si Moodle rechaza el guardado, la entrega se libera para reintentar con otro código. Si el resultado es desconocido, queda `incierta` y no se reintenta a ciegas. Tras guardar, cualquier error posterior se informa sin ocultar que ya se guardó.
 - **Declaración de entrega:** si la tarea la exige, `preparar_entrega` la devuelve y requiere `acepto_declaracion=true` explícito.
 - **Secretos:** se guardan como secretos del Worker (`wrangler secret put` o `--secrets-file`), nunca en el repositorio.
+
+## Pruebas
+
+- `npm test` ejecuta la suite de Node con dobles de prueba.
+- `npm run test:workers` ejecuta el Worker y el Durable Object en workerd con bindings sintéticos y salida de red bloqueada.
+
+En cada push y pull request, la CI usa Node 22, instala con `npm ci`, comprueba los tipos con `npm run typecheck`, ejecuta ambas suites y audita las dependencias de producción con `npm audit --omit=dev --audit-level=high`.
+Las acciones están fijadas por SHA completo (v4.4.0). Al actualizarlas, verifica el SHA del tag en el repositorio de la acción.
 
 ## Privacidad
 
