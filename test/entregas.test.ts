@@ -44,6 +44,24 @@ it("invalida el informe de rechazo solo al reservar un reintento válido", async
 	expect(await resultado(almacen, 59_000, "a")).toBe("desconocido");
 });
 
+it("un informe tardío de un intento anterior no pisa el de un reintento que avanzó o terminó", async () => {
+	const almacen = memoria();
+	await preparar(almacen, 0, entrega);
+	expect(await reservar(almacen, 59_000, "a", "287082", secreto)).toMatchObject({ ok: true });
+	await finalizar(almacen, 59_000, "a", "liberar");
+	// Reintento B (otro paso TOTP) que reserva y guarda antes de que llegue el informe de A.
+	const p = (await pendiente(almacen, 90_000))!;
+	await almacen.put({ pendiente: { ...p, estado: "guardada", avance: 90_000 }, intento_vigente: { id: "a", reserva: 90_000 } });
+	await guardarInforme(almacen, 91_000, "a", { error: "rechazo de A" }, 59_000);
+	expect(await resultado(almacen, 91_000, "a")).toBe("guardada");
+	await almacen.put({ pendiente: { ...p, estado: "guardada", enviar_para_calificar: false, avance: 90_000 } });
+	await finalizar(almacen, 92_000, "a", "hecho");
+	await guardarInforme(almacen, 93_000, "a", { error: "rechazo de A" }, 59_000);
+	expect(await resultado(almacen, 93_000, "a")).toBe("desconocido");
+	await guardarInforme(almacen, 93_000, "a", { guardada: true }, 90_000);
+	expect(await resultado(almacen, 93_000, "a")).toEqual({ guardada: true });
+});
+
 it("bloquea desde el quinto fallo, escala y reinicia al acertar", async () => {
 	const almacen = memoria();
 	await preparar(almacen, 0, { ...entrega, expira: 2_000_000_000_000 });
