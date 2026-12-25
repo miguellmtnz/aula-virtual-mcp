@@ -21,7 +21,8 @@
 		"MOODLE_URL": "https://aulavirtual.upct.es",
 		"ALLOWED_GITHUB_LOGIN": "<tu-usuario-de-github>",
 		"ALLOWED_GITHUB_ID": "<id-numérico-de-github>",
-		"REDACTAR_NOMBRES": "1"
+		"REDACTAR_NOMBRES": "1",
+		"PERMITIR_FOROS": "0"
 	},
 	/**
 	 * Note: Use secrets to store sensitive data.

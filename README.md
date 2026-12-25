@@ -2,12 +2,7 @@
 
 Servidor MCP remoto (Cloudflare Workers) que da a Claude acceso al Aula Virtual de la UPCT (Moodle) de **un único usuario**, mediante la API REST oficial del servicio `moodle_mobile_app`.
 
-> **Proyecto personal y no oficial.** No está afiliado, respaldado ni revisado por la Universidad Politécnica de Cartagena. Úsalo bajo tu responsabilidad y revisa antes la normativa de tu universidad. En la UPCT (ambas aprobadas por el Consejo de Gobierno el 17/12/2020):
->
-> - *Reglamento de uso del Aula Virtual UPCT*, art. 7.4: prohíbe la captación, distribución o divulgación de la información a la que se accede en el Aula Virtual, en especial los datos personales de otros usuarios y el material docente. Su art. 10.3 establece que subir un trabajo equivale a declarar que es original y propio.
-> - *Normativa de seguridad y uso de los recursos informáticos*, art. 10 («Uso de servicios en la nube, no titularidad de la UPCT»): el 10.3 prohíbe alojar información confidencial de la UPCT en nubes no ofrecidas por la institución sin autorización del Comité de Seguridad TIC, y el 10.4 prohíbe usar aplicaciones en la nube para tratar datos de terceras personas.
->
-> Esta herramienta hace pasar contenido del aula por Cloudflare y por el cliente MCP (ver *Tratamiento de datos*). Los avisos, foros y nombres de calificadores son datos de terceros: con `REDACTAR_NOMBRES=1` se ocultan los autores, pero los nombres que aparezcan dentro de los textos siguen pasando. No redistribuyas material docente ni datos de otros usuarios obtenidos con esta herramienta.
+> **Proyecto personal y no oficial**, sin relación con la Universidad Politécnica de Cartagena. Quien lo despliega trata sus propios datos del aula con proveedores externos (ver *Tratamiento de datos*) y es el único responsable de ese uso y de cumplir la normativa de su universidad. En la UPCT son relevantes el art. 7.4 del [Reglamento de uso del Aula Virtual](https://lex.upct.es/download/95d4cf0b-3f5e-4117-9505-4db0f3537a0d) (prohíbe divulgar datos personales de otros usuarios y material docente) y el art. 10 de la [Normativa de seguridad y uso de los recursos informáticos](https://lex.upct.es/download/cfa14391-2f66-4add-88f2-5eba53c10305) (servicios en la nube; el 10.4 prohíbe tratar en ellos datos de terceras personas). Por eso la herramienta de foros viene **desactivada** (`PERMITIR_FOROS=0`) y los nombres de terceros se ocultan (`REDACTAR_NOMBRES=1`).
 
 Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `MOODLE_URL`.
 
@@ -19,7 +14,7 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 | `temario` | lectura | Secciones, actividades y archivos de un curso en JSON compacto. `fileurl` va en forma corta (ruta tras `/webservice/pluginfile.php/`, que `leer_recurso` acepta). Filtra con `seccion`: coincidencia exacta primero y, si no la hay, parcial, sin distinguir mayúsculas ni acentos. Enlace de una actividad: `<aula>/mod/<tipo>/view.php?id=<cmid>` |
 | `leer_recurso` | lectura | Texto de un archivo del aula: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), texto, HTML y código. Detecta el formato por la firma de bytes. En PDF, las páginas cuyas fuentes Type 3 no tienen mapa Unicode se marcan con un aviso (con la `url_navegador`) en lugar de devolver texto basura, y el PDF original (hasta 8 MiB) se adjunta como recurso para que el cliente lo lea como documento (`adjuntar_pdf`: `auto`, `siempre`, `nunca`). Se procesan hasta 300 páginas; los binarios (`.pkt`, vídeo, imágenes…) devuelven metadatos y `url_navegador`. Acepta `fileurl` completo o corto; solo `pluginfile.php` del propio Moodle (la forma corta rechaza segmentos `.`/`..`, `//`, `?` y `#`), máx. 25 MiB, con límites contra zip bombs y XML sin DTD |
 | `leer_pagina` | lectura | Contenido de una actividad de tipo página |
-| `avisos` | lectura | Últimos mensajes de los foros de avisos (o de todos con `solo_avisos=false`), por fecha de creación descendente. Si no hay ninguno, indica qué foros revisó y cuántas discusiones tenía cada uno |
+| `avisos` | lectura | **Solo con `PERMITIR_FOROS=1`.** Últimos mensajes de los foros de avisos (o de todos con `solo_avisos=false`), por fecha de creación descendente. Si no hay ninguno, indica qué foros revisó y cuántas discusiones tenía cada uno |
 | `tareas_pendientes` | lectura | Eventos con fecha del calendario; en tareas devuelve `cmid` y `assignmentid` |
 | `estado_tarea` | lectura | Por `assignmentid` o `cmid`: enunciado y adjuntos, fechas, estado, nota, comentarios y archivos de corrección del profesor, y lo entregado. Cada archivo incluye `url_navegador` (sin token) |
 | `calificaciones` | lectura | Libro de calificaciones de una asignatura: nota, porcentaje, rango y comentario por elemento. Por defecto omite los elementos sin nota ni comentario y dice cuántos (`sin_calificar_ocultos`); `todas=true` los incluye |
@@ -73,8 +68,7 @@ Al usarlo, el contenido del aula pasa por terceros. Valóralo antes de desplegar
 
 - El servidor no guarda los archivos del aula: los descarga, extrae el texto y lo devuelve en la misma petición. La excepción es el texto extraído de un PDF, que se guarda **1 h** en la Cache API de Cloudflare (la clave es el SHA-256 del contenido) para no repetir la extracción al paginar con `offset`.
 - La observabilidad de Workers y la subida de source maps están **desactivadas** por defecto. Los logs no incluyen tokens, cuerpos OAuth ni nombres de usuario.
-- Los avisos y foros pueden contener datos personales de terceros (profesorado y estudiantes). `REDACTAR_NOMBRES=1` oculta los autores, pero no los nombres que aparezcan dentro del texto.
-- En la UPCT, el art. 10.4 de la *Normativa de seguridad y uso de los recursos informáticos* prohíbe tratar datos de terceras personas con aplicaciones en la nube no institucionales, y el art. 7.4 del *Reglamento de uso del Aula Virtual* prohíbe divulgar los datos personales de otros usuarios. Si no quieres que esos datos salgan del aula, no uses `avisos` sobre foros con mensajes de terceros.
+- Los avisos y foros contienen datos personales de terceros (profesorado y estudiantes). Por eso `avisos` no existe salvo que el despliegue ponga `PERMITIR_FOROS=1`, y aun así `REDACTAR_NOMBRES=1` oculta los autores, pero no los nombres que aparezcan dentro del texto.
 
 ## Puesta en marcha
 
@@ -94,7 +88,7 @@ Si te roban el token, revócalo en el aula: Perfil → Preferencias → Claves d
 
 ## Configuración
 
-Variables (`wrangler.jsonc`): `MCP_RESOURCE`, `MOODLE_URL`, `ALLOWED_GITHUB_LOGIN`, `ALLOWED_GITHUB_ID`, `REDACTAR_NOMBRES`.
+Variables (`wrangler.jsonc`): `MCP_RESOURCE`, `MOODLE_URL`, `ALLOWED_GITHUB_LOGIN`, `ALLOWED_GITHUB_ID`, `REDACTAR_NOMBRES` (por defecto `"1"`) y `PERMITIR_FOROS` (por defecto `"0"`: sin la herramienta `avisos`). Activar `PERMITIR_FOROS=1` es una decisión de quien despliega, bajo su responsabilidad.
 Secretos (ver `.dev.vars.example`): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY`, `MOODLE_TOKEN`, `TOTP_SECRET`.
 Bindings: KV `OAUTH_KV` (estado OAuth) y Durable Object `CONFIRMACIONES`.
 

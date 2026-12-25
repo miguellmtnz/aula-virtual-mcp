@@ -27,7 +27,7 @@ const confirmaciones = {
 	finalizar: (id: string, resultado: entregas.Resultado) => entregas.finalizar(almacen, ahora, id, resultado),
 };
 
-const { configuracion } = vi.hoisted(() => ({ configuracion: { redactar: "1" } }));
+const { configuracion } = vi.hoisted(() => ({ configuracion: { redactar: "1", foros: "1" } }));
 vi.mock("cloudflare:workers", () => ({
 	env: {
 		CONFIRMACIONES: { idFromName: () => "unico", get: () => confirmaciones },
@@ -39,6 +39,7 @@ vi.mock("cloudflare:workers", () => ({
 		MOODLE_URL: "https://aula.example",
 		MOODLE_TOKEN: "token-sintetico",
 		get REDACTAR_NOMBRES() { return configuracion.redactar; },
+		get PERMITIR_FOROS() { return configuracion.foros; },
 	},
 }));
 vi.mock("agents/mcp/server", () => ({
@@ -83,6 +84,7 @@ function simularMoodle(responder: (funcion: string, params: URLSearchParams) => 
 
 beforeEach(async () => {
 	configuracion.redactar = "1";
+	configuracion.foros = "1";
 	await iniciarServidor();
 });
 
@@ -141,6 +143,20 @@ describe("herramientas MCP de tareas", () => {
 		});
 		const { result } = await llamar("avisos", { courseid: 3, cantidad: 1 });
 		expect(JSON.parse(result!.content![0].text)).toMatchObject([{ asunto: "Nuevo" }]);
+	});
+
+	it("sin PERMITIR_FOROS=1 no existe la herramienta avisos ni se consulta ningún foro", async () => {
+		await servidor.close();
+		configuracion.foros = "0";
+		await iniciarServidor();
+		const funciones: string[] = [];
+		simularMoodle(funcion => { funciones.push(funcion); throw new Error("No debe llamarse a Moodle"); });
+		const nombres = ((await solicitar("tools/list")).result?.tools as { name: string }[] ?? []).map(t => t.name);
+		expect(nombres).not.toContain("avisos");
+		expect(nombres).toContain("calificaciones");
+		const respuesta = await llamar("avisos", { courseid: 3 });
+		expect(respuesta.result?.isError === true || "error" in respuesta).toBe(true);
+		expect(funciones).toEqual([]);
 	});
 
 	it("sin mensajes, informa de los foros revisados y sus discusiones", async () => {

@@ -394,47 +394,50 @@ function createServer() {
 		}),
 	);
 
-	server.registerTool(
-		"avisos",
-		{
-			description: "Últimos mensajes del foro de avisos (o de todos los foros) de una asignatura. Si no hay ninguno, devuelve qué foros se revisaron y cuántas discusiones tenía cada uno.",
-			inputSchema: z.object({
-				courseid: z.number().int(),
-				solo_avisos: z.boolean().default(true),
-				cantidad: z.number().int().min(1).max(50).default(10),
-			}),
-			annotations: ro,
-		},
-		seguro(async ({ courseid, solo_avisos, cantidad }) => {
-			const foros: any[] = await m.call("mod_forum_get_forums_by_courses", { courseids: [courseid] });
-			const sel = foros.filter((f) => !solo_avisos || f.type === "news");
-			const out = [];
-			const revisados: { foro: string; tipo: string; discusiones: number }[] = [];
-			for (const f of sel) {
-				// Moodle 5.2 admite SORTORDER_CREATED_DESC = 3 en mod_forum\local\vaults\discussion_list.
-				// Ampliamos la página porque los fijados pueden ocupar los primeros puestos.
-				const r: any = await m.call("mod_forum_get_forum_discussions", {
-					forumid: f.id, sortorder: 3, page: 0, perpage: Math.min(50, cantidad * 3),
-				});
-				revisados.push({ foro: f.name, tipo: f.type, discusiones: (r.discussions ?? []).length });
-				for (const d of r.discussions ?? []) {
-					out.push({
-						foro: f.name,
-						asunto: d.name,
-						// Con REDACTAR_NOMBRES=1 no sale el nombre de terceros hacia el cliente MCP.
-						autor: redactar ? "(oculto)" : d.userfullname,
-						fecha: fecha(d.created),
-						_ts: d.created,
-						mensaje: htmlToText(d.message),
+	// Los foros contienen datos de terceros: la herramienta solo existe si el despliegue lo permite expresamente.
+	if ((env.PERMITIR_FOROS as string) === "1") {
+		server.registerTool(
+			"avisos",
+			{
+				description: "Últimos mensajes del foro de avisos (o de todos los foros) de una asignatura. Si no hay ninguno, devuelve qué foros se revisaron y cuántas discusiones tenía cada uno.",
+				inputSchema: z.object({
+					courseid: z.number().int(),
+					solo_avisos: z.boolean().default(true),
+					cantidad: z.number().int().min(1).max(50).default(10),
+				}),
+				annotations: ro,
+			},
+			seguro(async ({ courseid, solo_avisos, cantidad }) => {
+				const foros: any[] = await m.call("mod_forum_get_forums_by_courses", { courseids: [courseid] });
+				const sel = foros.filter((f) => !solo_avisos || f.type === "news");
+				const out = [];
+				const revisados: { foro: string; tipo: string; discusiones: number }[] = [];
+				for (const f of sel) {
+					// Moodle 5.2 admite SORTORDER_CREATED_DESC = 3 en mod_forum\local\vaults\discussion_list.
+					// Ampliamos la página porque los fijados pueden ocupar los primeros puestos.
+					const r: any = await m.call("mod_forum_get_forum_discussions", {
+						forumid: f.id, sortorder: 3, page: 0, perpage: Math.min(50, cantidad * 3),
 					});
+					revisados.push({ foro: f.name, tipo: f.type, discusiones: (r.discussions ?? []).length });
+					for (const d of r.discussions ?? []) {
+						out.push({
+							foro: f.name,
+							asunto: d.name,
+							// Con REDACTAR_NOMBRES=1 no sale el nombre de terceros hacia el cliente MCP.
+							autor: redactar ? "(oculto)" : d.userfullname,
+							fecha: fecha(d.created),
+							_ts: d.created,
+							mensaje: htmlToText(d.message),
+						});
+					}
 				}
-			}
-			out.sort((a, b) => b._ts - a._ts);
-			// Sin resultados, se dice qué se revisó para distinguir «no hay foros» de «no hay mensajes».
-			if (!out.length) return json({ avisos: [], foros_en_curso: foros.length, revisados });
-			return json(out.slice(0, cantidad).map(({ _ts, ...r }) => r));
-		}),
-	);
+				out.sort((a, b) => b._ts - a._ts);
+				// Sin resultados, se dice qué se revisó para distinguir «no hay foros» de «no hay mensajes».
+				if (!out.length) return json({ avisos: [], foros_en_curso: foros.length, revisados });
+				return json(out.slice(0, cantidad).map(({ _ts, ...r }) => r));
+			}),
+		);
+	}
 
 	server.registerTool(
 		"tareas_pendientes",
