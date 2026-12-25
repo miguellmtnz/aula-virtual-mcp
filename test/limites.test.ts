@@ -53,7 +53,7 @@ it.each([JSON.stringify({ redirect_uris: permitidas }, null, 2), "no es JSON"])(
 	},
 );
 
-it.each([["token", "token"], ["authorize", "authorize"], ["callback", "authorize"]])(
+it.each([["confirmar/id", "confirmar"], ["token", "token"], ["authorize", "authorize"], ["callback", "authorize"]])(
 	"limita /%s por IP", async (ruta, grupo) => {
 		limit.mockResolvedValueOnce({ success: false });
 		const request = new Request("https://example.test/" + ruta, {
@@ -87,4 +87,18 @@ it("propaga los errores del proveedor", async () => {
 	const error = new Error("fallo del proveedor");
 	proveedor.mockRejectedValueOnce(error);
 	await expect(worker.fetch(registro("{}"), bindings, ctx)).rejects.toBe(error);
+});
+
+it("limita el registro antes de OAuth y conserva el cuerpo válido", async () => {
+	const enviar = (body: string, headers?: Record<string, string>) =>
+		worker.fetch(new Request("https://mcp.example/register", { method: "POST", body, headers }), bindings, ctx);
+	proveedor.mockImplementationOnce(async (request: Request) => new Response(await request.text()));
+	for (const respuesta of [await enviar("x", { "content-length": "16385" }), await enviar("x".repeat(16385))]) {
+		expect(respuesta.status).toBe(413);
+		expect(await respuesta.json()).toEqual({ error: "payload_too_large" });
+	}
+	expect(proveedor).not.toHaveBeenCalled();
+	const registro = JSON.stringify({ redirect_uris: ["https://client.example/callback"] });
+	expect(await (await enviar(registro)).text()).toBe(registro);
+	expect(proveedor).toHaveBeenCalledOnce();
 });

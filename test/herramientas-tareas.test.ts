@@ -1,7 +1,8 @@
-import { InMemoryTransport, type McpServer } from "@modelcontextprotocol/server";
+import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
 import { randomBytes } from "node:crypto";
 import { strToU8, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { env } from "cloudflare:workers";
 import { Moodle } from "../src/moodle";
 
 import * as entregas from "../src/entregas";
@@ -16,17 +17,24 @@ const { capturarServidor } = vi.hoisted(() => ({ capturarServidor: vi.fn<(_: () 
 let almacen: ReturnType<typeof memoria>;
 const ahora = 1_111_111_109_000;
 const confirmaciones = {
+	guardarInforme: async (id: string, datos: entregas.Informe["datos"], reserva?: number) => {
+		await entregas.guardarInforme(almacen, ahora, id, datos, reserva);
+	},
+	resultado: (id: string) => entregas.resultado(almacen, ahora, id),
 	pendiente: () => entregas.pendiente(almacen, ahora),
-	preparar: (p: entregas.Pendiente, id?: string) => entregas.preparar(almacen, ahora, p, id),
+	preparar: (p: entregas.Pendiente, id?: string, sustituir = false) => entregas.preparar(almacen, ahora, p, id, sustituir),
 	reservar: (id: string, codigo: string, secreto: string) => entregas.reservar(almacen, ahora, id, codigo, secreto),
 	finalizar: (id: string, resultado: entregas.Resultado) => entregas.finalizar(almacen, ahora, id, resultado),
 };
 
-const { configuracion } = vi.hoisted(() => ({ configuracion: { redactar: "1" } }));
+const { configuracion } = vi.hoisted(() => ({ configuracion: { redactar: "1", github: "123" as string | undefined } }));
 vi.mock("cloudflare:workers", () => ({
 	env: {
 		CONFIRMACIONES: { idFromName: () => "unico", get: () => confirmaciones },
+		MCP_RESOURCE: "https://worker.example/mcp",
+		COOKIE_ENCRYPTION_KEY: "clave-sintetica",
 		TOTP_SECRET: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+		ALLOWED_GITHUB_ID: "123",
 		ALLOWED_GITHUB_LOGIN: "usuario-sintetico",
 		MOODLE_URL: "https://aula.example",
 		MOODLE_TOKEN: "token-sintetico",
@@ -35,7 +43,7 @@ vi.mock("cloudflare:workers", () => ({
 }));
 vi.mock("agents/mcp/server", () => ({
 	createMcpHandler: capturarServidor,
-	getMcpAuthContext: () => ({ props: { login: "usuario-sintetico" } }),
+	getMcpAuthContext: () => ({ props: { id: configuracion.github, login: "usuario-sintetico" } }),
 }));
 vi.mock("@cloudflare/workers-oauth-provider", () => ({ default: class {} }));
 vi.mock("../src/github-handler", () => ({ GitHubHandler: {} }));
@@ -95,6 +103,17 @@ afterEach(async () => {
 	await servidor?.close();
 });
 
+it.each([undefined, "456"])("devuelve un servidor vacío con id %s", async github => {
+	configuracion.github = github;
+	try {
+		const registrar = vi.spyOn(McpServer.prototype, "registerTool");
+		await iniciarServidor();
+		expect(registrar).not.toHaveBeenCalled();
+	} finally {
+		configuracion.github = "123";
+	}
+});
+
 describe("herramientas MCP de tareas", () => {
 	it("incluye el aviso nuevo detrás de dos fijados antiguos", async () => {
 		simularMoodle((funcion, params) => {
@@ -107,6 +126,17 @@ describe("herramientas MCP de tareas", () => {
 		});
 		const { result } = await llamar("avisos", { courseid: 3, cantidad: 1 });
 		expect(JSON.parse(result!.content![0].text)).toMatchObject([{ asunto: "Nuevo" }]);
+	});
+
+	it("sin mensajes, informa de los foros revisados y sus discusiones", async () => {
+		simularMoodle((funcion) => {
+			if (funcion === "mod_forum_get_forums_by_courses") return [{ id: 1, type: "news", name: "Avisos" }, { id: 2, type: "general", name: "Dudas" }];
+			return { discussions: [] };
+		});
+		const { result } = await llamar("avisos", { courseid: 3 });
+		expect(JSON.parse(result!.content![0].text)).toEqual({
+			avisos: [], foros_en_curso: 2, revisados: [{ foro: "Avisos", tipo: "news", discusiones: 0 }],
+		});
 	});
 
 	it.each([
@@ -194,10 +224,10 @@ describe("herramientas MCP de tareas", () => {
 			return { exception: "webservice_access_exception", errorcode: "accessexception", message: "Acceso denegado" };
 		});
 		const informe = await llamar("calificaciones", { courseid: 3 });
-		expect(JSON.parse(informe.result!.content![0].text)).toEqual([{
+		expect(JSON.parse(informe.result!.content![0].text)).toEqual({ calificaciones: [{
 			nombre: "Práctica", tipo: "mod", modulo: "assign", instancia: 17, cmid: 81, nota: "85,00",
 			porcentaje: "85,00 %", rango: "0–100", comentario_profesor: "Buen análisis.",
-		}]);
+		}] });
 
 		permitido = false;
 		const respuesta = await llamar("calificaciones", { courseid: 3 });
@@ -438,9 +468,115 @@ describe("entregas MCP", () => {
 		return JSON.parse(result!.content![0].text);
 	}
 
+	async function ejecutar(id: string) {
+		const { ejecutarConfirmacion } = await import("../src/index");
+		return ejecutarConfirmacion(new Moodle(env.MOODLE_URL, env.MOODLE_TOKEN),
+			confirmaciones, id, "081804", env);
+	}
+
+	async function pagina(url: string, init?: RequestInit) {
+		const worker = (await import("../src/index")).default;
+		return worker.fetch(new Request(url, init), { ...env, LIMITE_OAUTH: { limit: async () => ({ success: true }) } }, {} as ExecutionContext);
+	}
+
+	async function resultado(id_entrega: string) {
+		const { result } = await llamar("resultado_entrega", { id_entrega });
+		return JSON.parse(result!.content![0].text);
+	}
+
+	it("publica únicamente el enlace de confirmación y la consulta de resultado", async () => {
+		const { result } = await solicitar("tools/list");
+		expect(result!.tools).not.toContainEqual(expect.objectContaining({ name: "confirmar_entrega" }));
+		expect(result!.tools).toContainEqual(expect.objectContaining({ name: "resultado_entrega" }));
+		simularMoodle(() => curso());
+		const { id_entrega, url_confirmacion } = await preparar();
+		expect(url_confirmacion).toBe(`https://worker.example/confirmar/${id_entrega}`);
+		expect(url_confirmacion).not.toMatch(/token/i);
+		expect(await resultado(id_entrega)).toBe("pendiente de confirmar");
+	});
+
+	it("preparar_entrega se niega sin subir nada si Moodle dice que la entrega no es editable", async () => {
+		const llamadas: string[] = [];
+		simularMoodle(fn => {
+			llamadas.push(fn);
+			if (fn === "mod_assign_get_assignments") return curso(0);
+			if (fn === "mod_assign_get_submission_status") return { lastattempt: { canedit: false, submission: { status: "submitted" } } };
+			return [];
+		});
+		const { result } = await llamar("preparar_entrega", { courseid: 3, assignmentid: 17, acepto_declaracion: true, archivos: [{ nombre: "a.txt", contenido_texto: "x" }] });
+		expect(result?.isError).toBe(true);
+		expect(result!.content![0].text).toContain("no admite cambios");
+		expect(llamadas).toEqual(["mod_assign_get_assignments", "mod_assign_get_submission_status"]);
+	});
+
+	it("muestra la preparación escapada y valida el origen y la firma antes de reservar", async () => {
+		simularMoodle(fn => fn === "mod_assign_get_assignments" ? curso(0) : []);
+		vi.spyOn(Moodle.prototype, "uploadDraft").mockResolvedValue(1);
+		const resumen = await preparar({
+			acepto_declaracion: true, texto_en_linea: `<script>&'"`,
+			archivos: [{ nombre: "a&b.txt", contenido_texto: "abc" }],
+		});
+		const url = resumen.url_confirmacion;
+		const get = await pagina(url);
+		expect(get.headers.get("Content-Security-Policy")).toBe("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+		expect(get.headers.get("X-Frame-Options")).toBe("DENY");
+		expect(get.headers.get("Cache-Control")).toBe("no-store");
+		expect(get.headers.get("Referrer-Policy")).toBe("no-referrer");
+		const html = await get.text();
+		for (const valor of ["Tarea", "Curso", "a&amp;b.txt", "3 bytes", resumen.archivos[0].sha256,
+			"&lt;script&gt;&amp;&#39;&quot;", "Acepto", "Entrega definitiva: Sí", "Caduca", "hora de Madrid"]) {
+			expect(html).toContain(valor);
+		}
+		expect(html).not.toContain("<script>");
+		const csrf = html.match(/name="csrf" value="([^"]+)"/)![1];
+		const reservar = vi.spyOn(confirmaciones, "reservar");
+		peticiones.length = 0;
+		const post = (body: string, origin = "https://worker.example") =>
+			pagina(url, { method: "POST", body, headers: { origin } });
+		const valido = `codigo=081804&csrf=${csrf}`;
+		expect((await post("codigo=081804")).status).toBe(403);
+		expect((await post("codigo=081804", "null")).status).toBe(403);
+		expect((await post("codigo=081804&csrf=" + "0".repeat(64))).status).toBe(403);
+		expect((await post(valido, "https://otro.example")).status).toBe(403);
+		expect((await post("x".repeat(4097))).status).toBe(413);
+		expect((await pagina(url, { method: "PUT" })).status).toBe(405);
+		expect(reservar).not.toHaveBeenCalled();
+		expect(peticiones).toEqual([]);
+		const fallo = await post(`codigo=000000&csrf=${csrf}`);
+		expect(await fallo.text()).toContain("1/5");
+		expect(peticiones).toEqual([]);
+		const respuesta = await post(valido, "null");
+		expect(respuesta.headers.get("Cache-Control")).toBe("no-store");
+		expect(await respuesta.text()).toContain("guardada");
+		expect(peticiones[0].get("wsfunction")).toBe("mod_assign_save_submission");
+		expect(await resultado(resumen.id_entrega)).toMatchObject({ guardada: true, tarea: "Tarea" });
+		expect(await entregas.resultado(almacen, ahora + 86400000, resumen.id_entrega)).toBe("desconocido");
+	});
+
+	it.each(["caducada", "inexistente"])("impide confirmar una entrega %s", async caso => {
+		simularMoodle(() => curso());
+		const { url_confirmacion, id_entrega } = await preparar();
+		const html = await (await pagina(url_confirmacion)).text();
+		const csrf = html.match(/name="csrf" value="([^"]+)"/)![1];
+		if (caso === "caducada") {
+			const pendiente = (await confirmaciones.pendiente())!;
+			vi.spyOn(Date, "now").mockReturnValue(pendiente.expira - 1);
+			expect(await (await pagina(url_confirmacion)).text()).toContain("<form");
+			vi.mocked(Date.now).mockReturnValue(pendiente.expira);
+			expect(await (await pagina(url_confirmacion)).text()).toContain("caducada");
+			pendiente.expira = ahora;
+			await almacen.put({ pendiente });
+		} else await almacen.delete("pendiente");
+		peticiones.length = 0;
+		expect(await (await pagina(url_confirmacion)).text()).not.toContain("<form");
+		expect((await pagina(url_confirmacion, { method: "POST", body: `codigo=081804&csrf=${csrf}` })).status).toBe(400);
+		expect(peticiones).toEqual([]);
+		expect(await resultado(id_entrega)).toBe("desconocido");
+	});
+
 	async function confirmar(enviar = true) {
 		const { id_entrega } = await preparar({ enviar_para_calificar: enviar, acepto_declaracion: true });
-		const { result } = await llamar("confirmar_entrega", { id_entrega, codigo_totp: "081804" });
+		const result = await ejecutar(id_entrega);
 		return result!;
 	}
 
@@ -449,7 +585,7 @@ describe("entregas MCP", () => {
 		const texto_en_linea = "#include <stdio.h>\n\ta & b";
 		const resumen = await preparar({ texto_en_linea, acepto_declaracion: true });
 		expect(resumen.texto_en_linea).toBe(texto_en_linea);
-		await llamar("confirmar_entrega", { id_entrega: resumen.id_entrega, codigo_totp: "081804" });
+		await ejecutar(resumen.id_entrega);
 		const envio = peticiones.find(p => p.get("wsfunction") === "mod_assign_save_submission")!;
 		expect(envio.get("plugindata[onlinetext_editor][text]")).toBe(
 			"<p>#include &lt;stdio.h&gt;<br>&nbsp;&nbsp;&nbsp;&nbsp;a &amp; b</p>",
@@ -485,14 +621,33 @@ describe("entregas MCP", () => {
 		{ nombre: "a.txt", contenido_texto: "€" },
 		{ nombre: "b.txt", contenido_texto: "b" },
 	];
-	const a = { filename: "a.txt", filesize: 3 };
-	const b = { filename: "b.txt", filesize: 1 };
+	const a = { filename: "a.txt", filesize: 3, fileurl: "a.txt" };
+	const b = { filename: "b.txt", filesize: 1, fileurl: "b.txt" };
 	const plugins = (files = [b, a], text = "<p>uno<br>dos</p>") => [
 		{ type: "file", fileareas: [{ files }] },
 		{ type: "onlinetext", editorfields: [{ text }] },
 	];
 
+	it("exige autorización para sustituir la preparación vigente", async () => {
+		simularMoodle(() => curso());
+		const subir = vi.spyOn(Moodle.prototype, "uploadDraft").mockResolvedValue(1);
+		await preparar({ archivos });
+		const original = await confirmaciones.pendiente();
+		const rechazo = await llamar("preparar_entrega", datos);
+		expect(rechazo.result?.isError).toBe(true);
+		expect(rechazo.result?.content?.[0].text).toMatch(/Tarea.*a.txt.*b.txt.*autorizar/);
+		expect(await confirmaciones.pendiente()).toEqual(original);
+		expect(subir).toHaveBeenCalledOnce();
+		const nueva = await preparar({ sustituir_preparada: true });
+		expect(nueva.id_entrega).not.toBe(original!.id);
+		expect((await confirmaciones.pendiente())?.id).toBe(nueva.id_entrega);
+	});
+
 	it.each([
+		{ caso: "hash distinto", aviso: "contenido" },
+		{ caso: "descarga fallida", aviso: "verificar" },
+		{ caso: "sin URL", observado: plugins([b, { ...a, fileurl: "" }]), aviso: "URL" },
+		{ caso: "sin hash", aviso: "antigua" },
 		{ caso: "contenido idéntico", enviar: false },
 		{ caso: "envío solicitado", enviar: true },
 		{ caso: "ya submitted", status: "submitted", enviar: true },
@@ -505,9 +660,14 @@ describe("entregas MCP", () => {
 		{ caso: "fecha antigua", segundos: -121, aviso: "fecha" },
 		{ caso: "sin fecha", segundos: null, aviso: "fecha" },
 	])("concilia el guardado con $caso", async ({
-		status = "draft", segundos = 0, observado = plugins(), enviar = false, antigua, sinPlugins, aviso,
+		caso, status = "draft", segundos = 0, observado = plugins(), enviar = false, antigua, sinPlugins, aviso,
 	}) => {
 		vi.spyOn(Moodle.prototype, "uploadDraft").mockResolvedValue(1);
+		vi.spyOn(Moodle.prototype, "download").mockImplementation(async url => {
+			if (caso === "descarga fallida") throw new Error("Red");
+			const texto = url === "a.txt" ? "€" : caso === "hash distinto" ? "c" : "b";
+			return { bytes: new TextEncoder().encode(texto), mime: "text/plain", urlNavegador: url };
+		});
 		simularMoodle(funcion => {
 			if (funcion === "mod_assign_get_assignments") return curso();
 			if (funcion === "mod_assign_get_submission_status") {
@@ -520,16 +680,17 @@ describe("entregas MCP", () => {
 		const { id_entrega } = await preparar({
 			archivos, texto_en_linea: "uno  dos", enviar_para_calificar: enviar, acepto_declaracion: true,
 		});
-		if (antigua) {
+		if (antigua || caso === "sin hash") {
 			const pendiente = await confirmaciones.pendiente();
-			Reflect.deleteProperty(pendiente!, "archivos");
+			if (antigua) Reflect.deleteProperty(pendiente!, "archivos");
+			else Reflect.deleteProperty(pendiente!.archivos[0], "sha256");
 			await almacen.put({ pendiente });
 		}
-		const { result } = await llamar("confirmar_entrega", { id_entrega, codigo_totp: "081804" });
+		const result = await ejecutar(id_entrega);
 		const informe = JSON.parse(result!.content![0].text);
 		expect(informe.estado_en_moodle).toBe(status);
 		expect(peticiones.map(p => p.get("wsfunction"))).toEqual([
-			"mod_assign_get_assignments", "mod_assign_save_submission", "mod_assign_get_submission_status",
+			"mod_assign_get_assignments", "mod_assign_get_submission_status", "mod_assign_save_submission", "mod_assign_get_submission_status",
 		]);
 		if (!aviso) {
 			if (enviar && status === "draft") expect(informe.envio_no_intentado).toEqual(expect.any(String));

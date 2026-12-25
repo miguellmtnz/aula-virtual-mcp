@@ -14,25 +14,27 @@ Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `
 | `temario` | lectura | Secciones, actividades y archivos de un curso en JSON compacto. `fileurl` va en forma corta (ruta tras `/webservice/pluginfile.php/`, que `leer_recurso` acepta). Filtra con `seccion`: coincidencia exacta primero y, si no la hay, parcial, sin distinguir mayúsculas ni acentos. Enlace de una actividad: `<aula>/mod/<tipo>/view.php?id=<cmid>` |
 | `leer_recurso` | lectura | Texto de un archivo del aula: PDF, Word (`.docx`), PowerPoint (`.pptx`), Excel (`.xlsx`), texto, HTML y código. Detecta el formato por la firma de bytes. En PDF, las páginas cuyas fuentes Type 3 no tienen mapa Unicode se marcan con un aviso (con la `url_navegador`) en lugar de devolver texto basura, y el PDF original (hasta 8 MiB) se adjunta como recurso para que el cliente lo lea como documento (`adjuntar_pdf`: `auto`, `siempre`, `nunca`). Se procesan hasta 300 páginas; los binarios (`.pkt`, vídeo, imágenes…) devuelven metadatos y `url_navegador`. Acepta `fileurl` completo o corto; solo `pluginfile.php` del propio Moodle (la forma corta rechaza segmentos `.`/`..`, `//`, `?` y `#`), máx. 25 MiB, con límites contra zip bombs y XML sin DTD |
 | `leer_pagina` | lectura | Contenido de una actividad de tipo página |
-| `avisos` | lectura | Últimos mensajes de los foros de avisos (o de todos con `solo_avisos=false`), por fecha de creación descendente |
+| `avisos` | lectura | Últimos mensajes de los foros de avisos (o de todos con `solo_avisos=false`), por fecha de creación descendente. Si no hay ninguno, indica qué foros revisó y cuántas discusiones tenía cada uno |
 | `tareas_pendientes` | lectura | Eventos con fecha del calendario; en tareas devuelve `cmid` y `assignmentid` |
 | `estado_tarea` | lectura | Por `assignmentid` o `cmid`: enunciado y adjuntos, fechas, estado, nota, comentarios y archivos de corrección del profesor, y lo entregado. Cada archivo incluye `url_navegador` (sin token) |
-| `calificaciones` | lectura | Libro de calificaciones de una asignatura: nota, porcentaje, rango y comentario por elemento |
+| `calificaciones` | lectura | Libro de calificaciones de una asignatura: nota, porcentaje, rango y comentario por elemento. Por defecto omite los elementos sin nota ni comentario y dice cuántos (`sin_calificar_ocultos`); `todas=true` los incluye |
 | `cuestionarios` | lectura | Cuestionarios de una asignatura: fechas, intentos permitidos, nota máxima y mi mejor nota |
 | `intentos_cuestionario` | lectura | Mis intentos de un cuestionario con estado, fechas y puntuación |
 | `revisar_intento` | lectura | Revisión de un intento **terminado** (`attemptid` + `quizid`): por pregunta, estado, puntuación, texto con mis respuestas marcadas (sin repetir cabecera, respuesta correcta ni retroalimentación, que van en sus campos), respuesta correcta, retroalimentación y comentario, según lo que permitan las opciones de revisión del cuestionario. Nunca lee intentos abiertos ni inicia, guarda o envía intentos |
-| `preparar_entrega` | escritura (borrador) | Sube archivos al área de borradores y guarda **una** entrega pendiente (15 min). No entrega nada |
-| `confirmar_entrega` | escritura | Entrega lo preparado. Exige un código TOTP de 6 dígitos |
+| `preparar_entrega` | escritura (borrador) | Sube archivos al área de borradores y guarda **una** entrega pendiente (15 min). No entrega nada. Devuelve `url_confirmacion` |
+| `resultado_entrega` | lectura | Informe de una entrega por `id_entrega` durante 24 h, o su estado si aún no se ha confirmado |
 
 ### Flujo de entregas
 
-1. `preparar_entrega` sube los archivos o el texto en línea (que se escapa como HTML) y devuelve el resumen completo. Si la tarea exige declaración, la devuelve y requiere `acepto_declaracion=true`, también en tareas sin borrador, donde confirmar ya es la entrega definitiva.
-2. `confirmar_entrega` verifica el TOTP y avanza por estados persistidos (`guardando`, `guardada`, `enviando`). La reserva no se libera hasta terminar. Tras 5 códigos erróneos se bloquea 15 minutos, y el bloqueo se duplica en cada repetición (máximo 24 h).
-3. Si Moodle no confirma el resultado, el servidor lo concilia con `mod_assign_get_submission_status` y nunca afirma «borrador» o «enviada» sin una respuesta explícita. Si sigue siendo incierto, bloquea nuevas preparaciones hasta que el usuario autorice `descartar_incierta=true`.
+1. `preparar_entrega` sube los archivos o el texto en línea (que se escapa como HTML) y devuelve el resumen y `url_confirmacion`. Si la tarea exige declaración, la devuelve y requiere `acepto_declaracion=true`, también en tareas sin borrador, donde confirmar ya es la entrega definitiva. Se niega si Moodle indica que la entrega no es editable (tarea cerrada o ya enviada). Para sustituir una preparación vigente hace falta `sustituir_preparada=true` con autorización expresa del usuario.
+2. El usuario abre `url_confirmacion` en el navegador. La página la genera el Worker a partir de la preparación guardada (tarea, archivos con SHA-256, texto, declaración) y pide allí el código TOTP. **El código nunca pasa por el cliente MCP**: aunque un documento del aula induzca a Claude a mostrar un resumen falso, el usuario ve lo que realmente se entregará. La página no carga JS ni recursos externos, prohíbe el framing y usa un token anti-CSRF. Tras 5 códigos erróneos se bloquea 15 minutos, y el bloqueo se duplica en cada repetición (máximo 24 h).
+3. La confirmación avanza por estados persistidos (`guardando`, `guardada`, `enviando`) y Claude consulta el informe con `resultado_entrega`. Si se pierde la respuesta de Moodle, el servidor concilia con `mod_assign_get_submission_status`: compara estado, fecha, texto, nombres y tamaños, y descarga cada archivo para comparar su SHA-256. Cualquier diferencia o fallo deja la entrega incierta, y nunca afirma «borrador» o «enviada» sin una respuesta explícita. Si sigue siendo incierta, bloquea nuevas preparaciones hasta que el usuario autorice `descartar_incierta=true`.
 
 ## Seguridad
 
-- **Acceso:** OAuth 2.1 (`@cloudflare/workers-oauth-provider`) con login de GitHub. Solo se acepta `ALLOWED_GITHUB_LOGIN`, comprobado en el callback y de nuevo en el servidor MCP.
+- **Acceso:** OAuth 2.1 (`@cloudflare/workers-oauth-provider`) con login de GitHub. Deben coincidir `ALLOWED_GITHUB_LOGIN` y el id numérico `ALLOWED_GITHUB_ID` (GitHub reasigna los nombres que se liberan), comprobados en el callback y de nuevo en el servidor MCP. Los tokens emitidos sin id requieren volver a autorizar el conector.
+- **Límites de cuerpo:** `/register` y `/token` admiten 16 KiB, `/confirmar` 4 KiB y `/mcp` 56 MiB (los 40 MiB máximos de una entrega en base64 más el JSON). Si se supera, HTTP 413 `payload_too_large`, también con cuerpo por fragmentos o `Content-Length` no válido.
+- **Plazos de Moodle:** 30 s por llamada REST y 60 s por descarga o subida. Un plazo agotado es un resultado desconocido y activa la conciliación de entregas.
 - **Confirmación de entregas:** TOTP (RFC 6238) verificado en un Durable Object de instancia única (`Confirmaciones`). Verificación, anti-repetición, bloqueo (5 fallos → 15 min) y cambio de estado son atómicos (`blockConcurrencyWhile`). Solo puede haber una entrega preparada a la vez, de modo que un código solo puede aplicarse a la última preparación mostrada al usuario.
 - **Fallos parciales:** si Moodle rechaza el guardado, la entrega se libera para reintentar con otro código. Si el resultado es desconocido, queda `incierta` y no se reintenta a ciegas. Tras guardar, cualquier error posterior se informa sin ocultar que ya se guardó.
 - **Declaración de entrega:** si la tarea la exige, `preparar_entrega` la devuelve y requiere `acepto_declaracion=true` explícito.
@@ -69,7 +71,7 @@ Al usarlo, el contenido del aula pasa por terceros. Valóralo antes de desplegar
 2. **Dependencias y tipos:** `npm install` y `npm run cf-typegen` (genera `worker-configuration.d.ts`, que no se versiona).
 3. **KV:** `npx wrangler kv namespace create OAUTH_KV` y pon el `id` en `wrangler.jsonc`.
 4. **OAuth App de GitHub** con callback `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/callback`.
-5. **Configura** `MCP_RESOURCE` y `ALLOWED_GITHUB_LOGIN` en `wrangler.jsonc`.
+5. **Configura** `MCP_RESOURCE`, `ALLOWED_GITHUB_LOGIN` y `ALLOWED_GITHUB_ID` (`gh api user --jq .id`) en `wrangler.jsonc`.
 6. **Clave TOTP** (base32, 160 bits), que también añades a tu app de autenticación:
    `python3 -c 'import base64,secrets;print(base64.b32encode(secrets.token_bytes(20)).decode())'`
 7. **Secretos** (`wrangler secret put` o `wrangler deploy --secrets-file`): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY` (64 hex aleatorios), `MOODLE_TOKEN`, `TOTP_SECRET`.
@@ -79,7 +81,7 @@ Si te roban el token, revócalo en el aula: Perfil → Preferencias → Claves d
 
 ## Configuración
 
-Variables (`wrangler.jsonc`): `MCP_RESOURCE`, `MOODLE_URL`, `ALLOWED_GITHUB_LOGIN`, `REDACTAR_NOMBRES`.
+Variables (`wrangler.jsonc`): `MCP_RESOURCE`, `MOODLE_URL`, `ALLOWED_GITHUB_LOGIN`, `ALLOWED_GITHUB_ID`, `REDACTAR_NOMBRES`.
 Secretos (ver `.dev.vars.example`): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY`, `MOODLE_TOKEN`, `TOTP_SECRET`.
 Bindings: KV `OAUTH_KV` (estado OAuth) y Durable Object `CONFIRMACIONES`.
 

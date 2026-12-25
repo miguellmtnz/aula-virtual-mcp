@@ -181,17 +181,25 @@ export function transformarEstado(tarea: TareaMoodle, estado: EstadoMoodle, reda
 	};
 }
 
-export function transformarCalificaciones(respuesta: CalificacionesMoodle, userid: number) {
+/** Sin `todas`, omite los elementos sin nota ni comentario (p. ej. actividades LTI con «-»), salvo el total del curso. */
+export function transformarCalificaciones(respuesta: CalificacionesMoodle, userid: number, todas = false) {
 	const items = respuesta.usergrades?.find((informe) => informe.userid === userid)?.gradeitems ?? [];
-	return items.map((item) => ({
-		nombre: htmlToText(item.itemname),
-		tipo: item.itemtype,
-		modulo: item.itemmodule || undefined,
-		nota: htmlToText(item.gradeformatted) || null,
-		porcentaje: htmlToText(item.percentageformatted) || null,
-		rango: htmlToText(item.rangeformatted) || null,
-		comentario_profesor: htmlToText(item.feedback) || null,
-		cmid: item.cmid || undefined,
-		instancia: item.iteminstance || undefined,
-	}));
+	const todos = items.map((item) => {
+		const nota = htmlToText(item.gradeformatted);
+		const comentario = htmlToText(item.feedback);
+		return {
+			nombre: htmlToText(item.itemname) || (item.itemtype === "course" ? "Total del curso" : ""),
+			tipo: item.itemtype,
+			modulo: item.itemmodule || undefined,
+			nota: nota && nota !== "-" ? nota : undefined,
+			porcentaje: (htmlToText(item.percentageformatted).replace(/^-$/, "")) || undefined,
+			rango: htmlToText(item.rangeformatted) || undefined,
+			comentario_profesor: comentario || undefined,
+			cmid: item.cmid || undefined,
+			instancia: item.iteminstance || undefined,
+		};
+	});
+	const calificaciones = todas ? todos : todos.filter((i) => i.tipo === "course" || i.nota || i.comentario_profesor);
+	const ocultos = todos.length - calificaciones.length;
+	return ocultos ? { calificaciones, sin_calificar_ocultos: ocultos } : { calificaciones };
 }

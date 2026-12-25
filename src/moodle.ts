@@ -1,3 +1,5 @@
+import { leerAcotado } from "./limites";
+
 // Cliente mínimo de la API REST de Moodle (servicio moodle_mobile_app).
 
 export class MoodleError extends Error {}
@@ -29,6 +31,16 @@ function flatten(params: Params, prefix = "", out = new URLSearchParams()): URLS
 
 const prefijoArchivo = "/webservice/pluginfile.php/";
 
+async function conPlazo<T>(funcion: string, ms: number, operacion: (signal: AbortSignal) => Promise<T>) {
+	const signal = AbortSignal.timeout(ms);
+	try {
+		return await operacion(signal);
+	} catch (error) {
+		if (signal.aborted) throw new MoodleError(`${funcion}: tiempo de espera agotado`);
+		throw error;
+	}
+}
+
 export class Moodle {
 	readonly origin: string;
 	constructor(baseUrl: string, private token: string) {
@@ -40,9 +52,11 @@ export class Moodle {
 		body.set("wstoken", this.token);
 		body.set("wsfunction", wsfunction);
 		body.set("moodlewsrestformat", "json");
-		const resp = await fetch(`${this.origin}/webservice/rest/server.php`, { method: "POST", body });
-		if (!resp.ok) throw new MoodleError(`${wsfunction}: HTTP ${resp.status}`);
-		const data: any = await resp.json();
+		const data: any = await conPlazo(wsfunction, 30_000, async signal => {
+			const resp = await fetch(`${this.origin}/webservice/rest/server.php`, { signal, method: "POST", body });
+			if (!resp.ok) throw new MoodleError(`${wsfunction}: HTTP ${resp.status}`);
+			return resp.json();
+		});
 		if (data && typeof data === "object" && "exception" in data) {
 			throw new MoodleRechazo(`${wsfunction}: ${data.errorcode} - ${data.message}`, data.errorcode);
 		}
@@ -85,38 +99,22 @@ export class Moodle {
 		for (const [clave, valor] of Array.from(u.searchParams)) {
 			if (/^(?:ws)?token$/i.test(clave) || (this.token && valor.includes(this.token))) u.searchParams.delete(clave);
 		}
-		const resp = await fetch(u, {
-			method: "POST",
-			body: new URLSearchParams({ token: this.token }),
-			redirect: "manual",
+		return conPlazo("download", 60_000, async signal => {
+			const resp = await fetch(u, {
+				signal, method: "POST",
+				body: new URLSearchParams({ token: this.token }),
+				redirect: "manual",
+			});
+			if (!resp.ok) throw new MoodleError(`Descarga fallida: HTTP ${resp.status}`);
+			const len = Number(resp.headers.get("content-length") ?? 0);
+			if (len > maxBytes) throw new MoodleError(`Archivo demasiado grande (${len} bytes, máximo ${maxBytes})`);
+			if (!resp.body) throw new MoodleError("Descarga fallida: respuesta sin cuerpo");
+			const bytes = await leerAcotado(resp.body, maxBytes);
+			if (!bytes) throw new MoodleError(`Archivo demasiado grande (más de ${maxBytes} bytes)`);
+			const navegador = new URL(u);
+			navegador.pathname = navegador.pathname.slice("/webservice".length);
+			return { bytes, mime: (resp.headers.get("content-type") ?? "").split(";")[0].trim(), urlNavegador: navegador.href };
 		});
-		if (!resp.ok) throw new MoodleError(`Descarga fallida: HTTP ${resp.status}`);
-		const len = Number(resp.headers.get("content-length") ?? 0);
-		if (len > maxBytes) throw new MoodleError(`Archivo demasiado grande (${len} bytes, máximo ${maxBytes})`);
-		if (!resp.body) throw new MoodleError("Descarga fallida: respuesta sin cuerpo");
-		// Lectura en streaming: se corta en cuanto se supera el límite, declare o no Content-Length.
-		const reader = resp.body.getReader();
-		const trozos: Uint8Array[] = [];
-		let total = 0;
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			total += value.byteLength;
-			if (total > maxBytes) {
-				await reader.cancel();
-				throw new MoodleError(`Archivo demasiado grande (más de ${maxBytes} bytes)`);
-			}
-			trozos.push(value);
-		}
-		const bytes = new Uint8Array(total);
-		let off = 0;
-		for (const t of trozos) {
-			bytes.set(t, off);
-			off += t.byteLength;
-		}
-		const navegador = new URL(u);
-		navegador.pathname = navegador.pathname.slice("/webservice".length);
-		return { bytes, mime: (resp.headers.get("content-type") ?? "").split(";")[0].trim(), urlNavegador: navegador.href };
 	}
 
 	// Sube archivos al área de borradores del usuario. Devuelve el itemid del borrador.
@@ -128,9 +126,11 @@ export class Moodle {
 			form.set("filearea", "draft");
 			form.set("itemid", String(itemid));
 			form.set("file_1", new Blob([f.bytes]), f.name);
-			const resp = await fetch(`${this.origin}/webservice/upload.php`, { method: "POST", body: form });
-			if (!resp.ok) throw new MoodleError(`Subida de ${f.name}: HTTP ${resp.status}`);
-			const data: any = await resp.json();
+			const data: any = await conPlazo("uploadDraft", 60_000, async signal => {
+				const resp = await fetch(`${this.origin}/webservice/upload.php`, { signal, method: "POST", body: form });
+				if (!resp.ok) throw new MoodleError(`Subida de ${f.name}: HTTP ${resp.status}`);
+				return resp.json();
+			});
 			if (!Array.isArray(data) || !data[0]?.itemid) {
 				throw new MoodleError(`Subida de ${f.name}: ${data?.error ?? data?.errorcode ?? "respuesta inesperada"}`);
 			}

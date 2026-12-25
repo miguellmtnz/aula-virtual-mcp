@@ -106,11 +106,27 @@ describe("transformarCalificaciones", () => {
 				] },
 			],
 		};
-		expect(transformarCalificaciones(respuesta, 2)).toEqual([
+		expect(JSON.parse(JSON.stringify(transformarCalificaciones(respuesta, 2)))).toEqual({ calificaciones: [
 			{ nombre: "Práctica", tipo: "mod", modulo: "assign", instancia: 17, cmid: 81, nota: "85,00",
 				porcentaje: "85,00 %", rango: "0–100", comentario_profesor: "Revisa el café." },
-			{ nombre: "Total", tipo: "course", nota: null, porcentaje: null, rango: null, comentario_profesor: null },
-		]);
+			{ nombre: "Total", tipo: "course" },
+		] });
+	});
+
+	it("omite por defecto los elementos sin nota ni comentario, salvo el total, y los cuenta", () => {
+		const respuesta = { usergrades: [{ userid: 2, gradeitems: [
+			{ itemname: "LTI 1", itemtype: "mod", itemmodule: "lti", gradeformatted: "-", percentageformatted: "-" },
+			{ itemname: "LTI 2", itemtype: "mod", itemmodule: "lti", gradeformatted: "-", feedback: "<p>Ver rúbrica</p>" },
+			{ itemname: "Test", itemtype: "mod", itemmodule: "quiz", gradeformatted: "7,50" },
+			{ itemname: "", itemtype: "course", gradeformatted: "-" },
+		] }] };
+		const r = JSON.parse(JSON.stringify(transformarCalificaciones(respuesta, 2)));
+		expect(r.sin_calificar_ocultos).toBe(1);
+		expect(r.calificaciones.map((i: any) => i.nombre)).toEqual(["LTI 2", "Test", "Total del curso"]);
+		expect(r.calificaciones[2]).not.toHaveProperty("nota");
+		const todas = transformarCalificaciones(respuesta, 2, true);
+		expect(todas.calificaciones).toHaveLength(4);
+		expect(todas).not.toHaveProperty("sin_calificar_ocultos");
 	});
 });
 

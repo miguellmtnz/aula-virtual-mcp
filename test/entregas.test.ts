@@ -1,6 +1,6 @@
 import { memoria } from "./fixtures/memoria";
 import { expect, it } from "vitest";
-import { finalizar, pendiente, preparar, reservar, type Pendiente } from "../src/entregas";
+import { finalizar, guardarInforme, pendiente, preparar, reservar, resultado, type Pendiente } from "../src/entregas";
 
 const minuto = 60_000;
 const entrega: Pendiente = {
@@ -21,12 +21,27 @@ it.each(["guardando", "guardada", "enviando"])("protege %s tras el TTL y recuper
 	const otra = { ...entrega, id: "b" };
 	await expect(preparar(almacen, limite, otra)).rejects.toThrow();
 	expect(await reservar(almacen, limite, "a", "287082", secreto)).toMatchObject({ ok: false });
-	expect(await pendiente(almacen, limite)).toMatchObject({ estado: fase });
+	expect(await resultado(almacen, limite, "a")).toBe(fase);
+	expect(await resultado(almacen, limite + 1, "a")).toBe("incierta");
 	await expect(preparar(almacen, limite + 1, otra)).rejects.toThrow("incierta");
 	expect(await pendiente(almacen, limite + 1)).toMatchObject({ estado: "incierta" });
 	await expect(finalizar(almacen, limite + 1, "a", "hecho")).rejects.toThrow();
 	await preparar(almacen, limite + 1, otra, "a");
 	expect(await pendiente(almacen, limite + 1)).toMatchObject({ id: "b", estado: "lista" });
+});
+
+it("invalida el informe de rechazo solo al reservar un reintento válido", async () => {
+	const almacen = memoria();
+	await preparar(almacen, 0, entrega);
+	const rechazo = { error: "No cambió nada" };
+	await guardarInforme(almacen, 0, "a", rechazo);
+	await reservar(almacen, 59_000, "a", "000000", secreto);
+	expect(await resultado(almacen, 59_000, "a")).toEqual(rechazo);
+	await reservar(almacen, 59_000, "a", "287082", secreto);
+	await guardarInforme(almacen, 59_000, "a", rechazo, 30_000);
+	expect(await resultado(almacen, 59_000, "a")).toBe("guardando");
+	await finalizar(almacen, 59_000, "a", "hecho");
+	expect(await resultado(almacen, 59_000, "a")).toBe("desconocido");
 });
 
 it("bloquea desde el quinto fallo, escala y reinicia al acertar", async () => {

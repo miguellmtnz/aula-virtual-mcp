@@ -12,10 +12,12 @@ export type Pendiente = {
 	nombre: string;
 	curso: string;
 	itemid: number | null;
-	archivos: { nombre: string; bytes: number }[];
+	archivos: { nombre: string; bytes: number; sha256: string }[];
 	texto: string | null;
 	enviar_para_calificar: boolean;
 	acepta_declaracion: boolean;
+	declaracion?: string | null;
+	definitiva?: boolean;
 };
 
 export interface Almacen {
@@ -28,11 +30,15 @@ type Fallos = { n: number; duracion?: number; bloqueado_hasta?: number; desde?: 
 export type Reserva = { ok: true; p: Pendiente } | { ok: false; motivo: string };
 export type Resultado = "guardada" | "enviando" | "liberar" | "incierta" | "hecho";
 
+function abandonada(p: Pendiente, ahora: number) {
+	return p.avance === undefined || ahora - p.avance > 10 * MINUTO;
+}
+
 export async function pendiente(almacen: Almacen, ahora: number) {
 	const p = await almacen.get<Pendiente>("pendiente");
 	if (!p || p.estado === "lista" || p.estado === "incierta") return p;
 	// Las reservas antiguas en_curso carecen de marca de avance.
-	if (p.avance === undefined || ahora - p.avance > 10 * MINUTO) {
+	if (abandonada(p, ahora)) {
 		p.estado = "incierta";
 		await almacen.put({ pendiente: p });
 	}
@@ -41,7 +47,11 @@ export async function pendiente(almacen: Almacen, ahora: number) {
 
 export class ConflictoEntrega extends Error {}
 
-export function comprobarPreparacion(previa: Pendiente | undefined, consultada?: string) {
+export function comprobarPreparacion(previa: Pendiente | undefined, consultada?: string, sustituir = false, ahora = Date.now()) {
+	if (previa?.estado === "lista" && previa.expira > ahora && !sustituir) {
+		const archivos = previa.archivos.map(f => f.nombre).join(", ") || "sin archivos";
+		throw new ConflictoEntrega(`Ya hay una entrega preparada para ${previa.nombre} (${archivos}). El usuario debe autorizar la sustitución con sustituir_preparada=true.`);
+	}
 	if (previa?.estado === "incierta") {
 		if (previa.id !== consultada) throw new ConflictoEntrega("Entrega incierta. Consulta estado_tarea o usa descartar_incierta");
 	} else if (consultada !== undefined || (previa && previa.estado !== "lista")) {
@@ -49,9 +59,9 @@ export function comprobarPreparacion(previa: Pendiente | undefined, consultada?:
 	}
 }
 
-export async function preparar(almacen: Almacen, ahora: number, p: Pendiente, consultada?: string) {
+export async function preparar(almacen: Almacen, ahora: number, p: Pendiente, consultada?: string, sustituir = false) {
 	const previa = await pendiente(almacen, ahora);
-	comprobarPreparacion(previa, consultada);
+	comprobarPreparacion(previa, consultada, sustituir, ahora);
 	await almacen.put({ pendiente: p });
 	return { sustituida: previa && (previa.estado === "incierta" || previa.expira > ahora) ? previa.nombre : null };
 }
@@ -81,6 +91,7 @@ export async function reservar(almacen: Almacen, ahora: number, id: string, codi
 	}
 	p.estado = "guardando";
 	p.avance = ahora;
+	await almacen.delete(`informe:${id}`);
 	await almacen.put({ ultimo_paso: paso, pendiente: p, fallos: { n: 0 } });
 	return { ok: true, p };
 }
@@ -101,4 +112,26 @@ export async function finalizar(almacen: Almacen, ahora: number, id: string, res
 	} else {
 		await almacen.put({ pendiente: { ...p, estado: resultado === "liberar" ? "lista" : resultado, avance: ahora } });
 	}
+}
+
+export type Informe = { expira: number; datos: Record<string, unknown> };
+
+export async function guardarInforme(almacen: Almacen, ahora: number, id: string, datos: Informe["datos"], reserva?: number) {
+	// Tras liberar un rechazo, otra reserva puede adelantarse al guardado del informe.
+	if (reserva !== undefined) {
+		const p = await almacen.get<Pendiente>("pendiente");
+		if (p?.id === id && p.estado === "guardando" && p.avance !== reserva) return;
+	}
+	const expira = ahora + 24 * 60 * MINUTO;
+	await almacen.put({ [`informe:${id}`]: { expira, datos } });
+	return expira;
+}
+
+export async function resultado(almacen: Almacen, ahora: number, id: string) {
+	const informe = await almacen.get<Informe>(`informe:${id}`);
+	if (informe && informe.expira > ahora) return informe.datos;
+	const p = await almacen.get<Pendiente>("pendiente");
+	if (p?.id !== id) return "desconocido";
+	if (p.estado !== "lista") return abandonada(p, ahora) ? "incierta" : p.estado;
+	return p.expira > ahora ? "pendiente de confirmar" : "desconocido";
 }

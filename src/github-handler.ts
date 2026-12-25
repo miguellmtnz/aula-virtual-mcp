@@ -176,9 +176,9 @@ app.get("/callback", async (c) => {
 
 	// Fetch the user info from GitHub
 	const user = await new Octokit({ auth: accessToken }).rest.users.getAuthenticated();
-	const { login, name } = user.data;
-	if (login.toLowerCase() !== env.ALLOWED_GITHUB_LOGIN.toLowerCase()) {
-		console.warn("Acceso denegado a un login de GitHub no autorizado");
+	const { login, name, id } = user.data;
+	if (String(id) !== env.ALLOWED_GITHUB_ID || login.toLowerCase() !== env.ALLOWED_GITHUB_LOGIN.toLowerCase()) {
+		console.warn("Acceso denegado a un usuario de GitHub no autorizado");
 		return c.text("Acceso denegado", 403);
 	}
 
@@ -188,7 +188,7 @@ app.get("/callback", async (c) => {
 			label: name,
 		},
 		// This will be available through getMcpAuthContext() in MCP handlers.
-		props: { login, name: name ?? login } as Props,
+		props: { login, id: String(id), name: name ?? login } satisfies Props & { id: string },
 		request: oauthReqInfo,
 		scope: oauthReqInfo.scope,
 		userId: login,

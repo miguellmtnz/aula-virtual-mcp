@@ -20,6 +20,7 @@
 		"MCP_RESOURCE": "https://aula-virtual-mcp.<tu-subdominio>.workers.dev/mcp",
 		"MOODLE_URL": "https://aulavirtual.upct.es",
 		"ALLOWED_GITHUB_LOGIN": "<tu-usuario-de-github>",
+		"ALLOWED_GITHUB_ID": "<id-numérico-de-github>",
 		"REDACTAR_NOMBRES": "1"
 	},
 	/**
