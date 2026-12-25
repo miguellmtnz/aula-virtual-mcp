@@ -6,8 +6,6 @@ Servidor MCP remoto (Cloudflare Workers) que da a Claude acceso al Aula Virtual 
 
 Funciona con cualquier Moodle que tenga activado el servicio móvil, cambiando `MOODLE_URL`.
 
-Si el token es antiguo o pertenece a otro usuario, el conector solo ofrece `reautorizar_conector`, que explica cómo volver a autorizarlo.
-
 ## Herramientas
 
 | Herramienta | Tipo | Descripción |
@@ -25,6 +23,7 @@ Si el token es antiguo o pertenece a otro usuario, el conector solo ofrece `reau
 | `revisar_intento` | lectura | Revisión de un intento **terminado** (`attemptid` + `quizid`): por pregunta, estado, puntuación, texto con mis respuestas marcadas (sin repetir cabecera, respuesta correcta ni retroalimentación, que van en sus campos), respuesta correcta, retroalimentación y comentario, según lo que permitan las opciones de revisión del cuestionario. Nunca lee intentos abiertos ni inicia, guarda o envía intentos |
 | `preparar_entrega` | escritura (borrador) | Sube archivos al área de borradores y guarda **una** entrega pendiente (15 min). No entrega nada. Devuelve `url_confirmacion` |
 | `resultado_entrega` | lectura | Informe de una entrega por `id_entrega` durante 24 h, o su estado si aún no se ha confirmado |
+| `reautorizar_conector` | lectura | Única herramienta disponible si el token OAuth es antiguo o de otro usuario: explica cómo volver a autorizar el conector |
 
 ### Flujo de entregas
 
@@ -37,24 +36,23 @@ Si el token es antiguo o pertenece a otro usuario, el conector solo ofrece `reau
 - **Acceso:** OAuth 2.1 (`@cloudflare/workers-oauth-provider`) con login de GitHub. Deben coincidir `ALLOWED_GITHUB_LOGIN` y el id numérico `ALLOWED_GITHUB_ID` (GitHub reasigna los nombres que se liberan), comprobados en el callback y de nuevo en el servidor MCP. Los tokens emitidos sin id requieren volver a autorizar el conector.
 - **Límites de cuerpo:** `/register` y `/token` admiten 16 KiB, `/confirmar` 4 KiB y `/mcp` 56 MiB (los 40 MiB máximos de una entrega en base64 más el JSON). Si se supera, HTTP 413 `payload_too_large`, también con cuerpo por fragmentos o `Content-Length` no válido.
 - **Plazos de Moodle:** 30 s por llamada REST y 60 s por descarga o subida. Un plazo agotado es un resultado desconocido y activa la conciliación de entregas.
-- **Confirmación de entregas:** TOTP (RFC 6238) verificado en un Durable Object de instancia única (`Confirmaciones`). Verificación, anti-repetición, bloqueo (5 fallos → 15 min) y cambio de estado son atómicos (`blockConcurrencyWhile`). Solo puede haber una entrega preparada a la vez, de modo que un código solo puede aplicarse a la última preparación mostrada al usuario.
+- **Confirmación de entregas:** TOTP (RFC 6238) verificado en un Durable Object de instancia única (`Confirmaciones`). Verificación, anti-repetición, bloqueo (5 fallos → 15 min) y cambio de estado son atómicos (`blockConcurrencyWhile`). Solo puede haber una entrega preparada a la vez, y el código se teclea en la página de esa preparación concreta (`/confirmar/<id_entrega>`): si se sustituye la preparación, el código enviado a la página anterior se rechaza. Solo el último intento de cada entrega puede escribir su informe.
 - **Fallos parciales:** si Moodle rechaza el guardado, la entrega se libera para reintentar con otro código. Si el resultado es desconocido, queda `incierta` y no se reintenta a ciegas. Tras guardar, cualquier error posterior se informa sin ocultar que ya se guardó.
 - **Declaración de entrega:** si la tarea la exige, `preparar_entrega` la devuelve y requiere `acepto_declaracion=true` explícito.
 - **Secretos:** se guardan como secretos del Worker (`wrangler secret put` o `--secrets-file`), nunca en el repositorio.
+- **Rate limiting:** binding opcional de Workers Rate Limiting `LIMITE_OAUTH`, con `"ratelimits": [{ "name": "LIMITE_OAUTH", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } }]` en `wrangler.jsonc`: 20 peticiones cada 60 segundos por IP y grupo de rutas. `/register`, `/token` y `/confirmar` tienen límites independientes; `/authorize` y `/callback` comparten el suyo. Sin el binding, el Worker avisa una sola vez y permite las peticiones sin límite.
+- **Registro dinámico de clientes:** exige URI de redirección HTTPS con host. Solo admite HTTP para `localhost`, `127.0.0.1` y `[::1]`. Rechaza URI mal formadas, con credenciales o con fragmentos.
 
 ## Pruebas
 
-- `npm test` ejecuta la suite de Node con dobles de prueba.
+- `npm test` ejecuta la suite de Node con dobles de prueba y fixtures sintéticos (sin red ni datos reales).
+- `npm run typecheck` genera los tipos de Wrangler y ejecuta `tsc`.
 - `npm run test:workers` ejecuta el Worker y el Durable Object en workerd con bindings sintéticos y salida de red bloqueada.
 
 En cada push y pull request, la CI usa Node 22, instala con `npm ci`, comprueba los tipos con `npm run typecheck`, ejecuta ambas suites y audita las dependencias de producción con `npm audit --omit=dev --audit-level=high`.
 Las acciones están fijadas por SHA completo (v4.4.0). Al actualizarlas, verifica el SHA del tag en el repositorio de la acción.
 
 ## Privacidad
-
-El binding opcional de Workers Rate Limiting `LIMITE_OAUTH` admite la configuración `"ratelimits": [{ "name": "LIMITE_OAUTH", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } }]`. Limita a 20 peticiones cada 60 segundos por IP y grupo de rutas. `/register` y `/token` tienen límites independientes. `/authorize` y `/callback` comparten el suyo. Sin el binding, el Worker avisa una sola vez y permite las peticiones sin límite.
-
-El registro dinámico exige URI de redirección HTTPS con host. Solo admite HTTP para `localhost`, `127.0.0.1` y `[::1]`. Rechaza URI mal formadas, con credenciales o con fragmentos.
 
 `REDACTAR_NOMBRES` vale `"1"` por defecto: `avisos` devuelve `"autor": "(oculto)"` en lugar del nombre de quien escribe. Limitación: si un mensaje menciona a alguien en su texto, ese nombre sigue apareciendo.
 
@@ -64,11 +62,11 @@ Al usarlo, el contenido del aula pasa por terceros. Valóralo antes de desplegar
 
 | Proveedor | Qué recibe | Dónde |
 |---|---|---|
-| Cloudflare (Workers, KV, Durable Objects) | Token de Moodle (secreto cifrado), sesiones OAuth, entregas preparadas (hasta 15 min), y en tránsito todo lo que devuelven las herramientas | Infraestructura de Cloudflare |
+| Cloudflare (Workers, KV, Durable Objects, Cache API) | Token de Moodle (secreto cifrado), sesiones OAuth, entregas preparadas (hasta 15 min, con nombres y SHA-256 de los archivos y el texto en línea), informes de entrega (24 h), texto extraído de PDF (caché de 1 h) y, en tránsito, todo lo que devuelven las herramientas | Infraestructura de Cloudflare |
 | El cliente MCP (p. ej. Anthropic, si usas Claude) | Respuestas de las herramientas: temario, texto de documentos, avisos, tareas | Según la política del cliente; revisa sus ajustes de privacidad y de uso de datos para entrenamiento |
 | GitHub | Login OAuth (`read:user`) | GitHub |
 
-- El servidor no guarda copia del material del aula: lo descarga, extrae el texto y lo devuelve en la misma petición.
+- El servidor no guarda los archivos del aula: los descarga, extrae el texto y lo devuelve en la misma petición. La excepción es el texto extraído de un PDF, que se guarda **1 h** en la Cache API de Cloudflare (la clave es el SHA-256 del contenido) para no repetir la extracción al paginar con `offset`.
 - La observabilidad de Workers y la subida de source maps están **desactivadas** por defecto. Los logs no incluyen tokens, cuerpos OAuth ni nombres de usuario.
 - Los avisos y foros pueden contener datos personales de terceros (profesorado y estudiantes). `REDACTAR_NOMBRES=1` oculta los autores, pero no los nombres que aparezcan dentro del texto.
 - La normativa de tu universidad puede restringir el tratamiento de esos datos en servicios en la nube no institucionales. En la UPCT, ver el art. 10 de la *Normativa de seguridad y uso de los recursos informáticos*.
@@ -105,13 +103,6 @@ npx wrangler logout
 ```
 
 Renovar el token de Moodle: `npx wrangler secret put MOODLE_TOKEN`.
-
-## Tests
-
-```
-npm test          # Vitest, con fixtures sintéticos (sin red ni datos reales)
-npm run typecheck # genera los tipos de Wrangler y ejecuta tsc
-```
 
 ## Licencia
 
