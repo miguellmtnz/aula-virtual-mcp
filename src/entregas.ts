@@ -92,8 +92,12 @@ export async function reservar(almacen: Almacen, ahora: number, id: string, codi
 	p.estado = "guardando";
 	p.avance = ahora;
 	await almacen.delete(`informe:${id}`);
-	// Solo el intento vigente puede escribir el informe de esta entrega (ver guardarInforme).
-	await almacen.put({ ultimo_paso: paso, pendiente: p, fallos: { n: 0 }, intento_vigente: { id, reserva: ahora } });
+	// Solo el intento vigente de ESTA entrega puede escribir su informe (ver guardarInforme). El marcador es por id y
+	// vive más que cualquier informe, para que reservar otra entrega no deje desprotegida a esta.
+	await almacen.put({
+		ultimo_paso: paso, pendiente: p, fallos: { n: 0 },
+		[`intento:${id}`]: { reserva: ahora, expira: ahora + VIDA_INTENTO } satisfies Intento,
+	});
 	return { ok: true, p };
 }
 
@@ -116,13 +120,16 @@ export async function finalizar(almacen: Almacen, ahora: number, id: string, res
 }
 
 export type Informe = { expira: number; datos: Record<string, unknown> };
+export type Intento = { reserva: number; expira: number };
+// Un informe vive 24 h desde que se escribe; el marcador del intento, 25 h desde la reserva (margen para el flujo).
+export const VIDA_INTENTO = 25 * 60 * MINUTO;
 
 export async function guardarInforme(almacen: Almacen, ahora: number, id: string, datos: Informe["datos"], reserva?: number) {
 	// Tras liberar un rechazo, otra reserva puede adelantarse y avanzar (o terminar) antes de que
 	// llegue este informe: solo escribe el intento vigente, sea cual sea el estado de la pendiente.
 	if (reserva !== undefined) {
-		const vigente = await almacen.get<{ id: string; reserva: number }>("intento_vigente");
-		if (vigente?.id === id && vigente.reserva !== reserva) return;
+		const vigente = await almacen.get<Intento>(`intento:${id}`);
+		if (vigente && vigente.reserva !== reserva) return;
 	}
 	const expira = ahora + 24 * 60 * MINUTO;
 	await almacen.put({ [`informe:${id}`]: { expira, datos } });

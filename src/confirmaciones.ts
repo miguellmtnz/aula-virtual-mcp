@@ -24,7 +24,12 @@ export class Confirmaciones extends DurableObject<Env> {
 	}
 
 	async reservar(id: string, codigo: string, secreto: string) {
-		return this.ctx.blockConcurrencyWhile(() => entregas.reservar(this.ctx.storage, Date.now(), id, codigo, secreto));
+		return this.ctx.blockConcurrencyWhile(async () => {
+			const r = await entregas.reservar(this.ctx.storage, Date.now(), id, codigo, secreto);
+			// La alarma limpia también el marcador del intento aunque nunca llegue a escribirse un informe.
+			if (r.ok && await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + entregas.VIDA_INTENTO);
+			return r;
+		});
 	}
 
 	async finalizar(id: string, resultado: entregas.Resultado) {
@@ -44,10 +49,11 @@ export class Confirmaciones extends DurableObject<Env> {
 
 	async alarm() {
 		await this.ctx.blockConcurrencyWhile(async () => {
-			const informes = await this.ctx.storage.list<entregas.Informe>({ prefix: "informe:" });
+			const informes = await this.ctx.storage.list<{ expira: number }>({ prefix: "informe:" });
+			const intentos = await this.ctx.storage.list<{ expira: number }>({ prefix: "intento:" });
 			const ahora = Date.now();
 			let siguiente = Infinity;
-			for (const [clave, informe] of informes) {
+			for (const [clave, informe] of [...informes, ...intentos]) {
 				if (informe.expira <= ahora) await this.ctx.storage.delete(clave);
 				else siguiente = Math.min(siguiente, informe.expira);
 			}

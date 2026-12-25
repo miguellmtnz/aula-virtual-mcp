@@ -51,7 +51,7 @@ it("un informe tardío de un intento anterior no pisa el de un reintento que ava
 	await finalizar(almacen, 59_000, "a", "liberar");
 	// Reintento B (otro paso TOTP) que reserva y guarda antes de que llegue el informe de A.
 	const p = (await pendiente(almacen, 90_000))!;
-	await almacen.put({ pendiente: { ...p, estado: "guardada", avance: 90_000 }, intento_vigente: { id: "a", reserva: 90_000 } });
+	await almacen.put({ pendiente: { ...p, estado: "guardada", avance: 90_000 }, "intento:a": { reserva: 90_000, expira: 10 ** 12 } });
 	await guardarInforme(almacen, 91_000, "a", { error: "rechazo de A" }, 59_000);
 	expect(await resultado(almacen, 91_000, "a")).toBe("guardada");
 	await almacen.put({ pendiente: { ...p, estado: "guardada", enviar_para_calificar: false, avance: 90_000 } });
@@ -60,6 +60,22 @@ it("un informe tardío de un intento anterior no pisa el de un reintento que ava
 	expect(await resultado(almacen, 93_000, "a")).toBe("desconocido");
 	await guardarInforme(almacen, 93_000, "a", { guardada: true }, 90_000);
 	expect(await resultado(almacen, 93_000, "a")).toEqual({ guardada: true });
+});
+
+it("el informe tardío de un intento sigue bloqueado aunque después se reserve otra entrega", async () => {
+	const almacen = memoria();
+	await preparar(almacen, 0, entrega);
+	expect(await reservar(almacen, 59_000, "a", "287082", secreto)).toMatchObject({ ok: true });
+	await finalizar(almacen, 59_000, "a", "liberar");
+	// Reintento B de la misma entrega, que termina con éxito y deja su informe.
+	await almacen.put({ "intento:a": { reserva: 90_000, expira: 10 ** 12 } });
+	await guardarInforme(almacen, 91_000, "a", { guardada: true }, 90_000);
+	await almacen.delete("pendiente");
+	// Otra entrega C se prepara y se reserva: no debe desproteger a "a".
+	await preparar(almacen, 120_000, { ...entrega, id: "c", expira: 10 ** 12 });
+	expect(await reservar(almacen, 120_000, "c", "338314", secreto)).toMatchObject({ ok: true });
+	await guardarInforme(almacen, 130_000, "a", { error: "rechazo de A" }, 59_000);
+	expect(await resultado(almacen, 130_000, "a")).toEqual({ guardada: true });
 });
 
 it("bloquea desde el quinto fallo, escala y reinicia al acertar", async () => {
