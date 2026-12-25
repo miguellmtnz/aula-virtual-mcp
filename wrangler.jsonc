@@ -2,10 +2,6 @@
  * For more details on how to configure Wrangler, refer to:
  * https://developers.cloudflare.com/workers/wrangler/configuration/
  */
-/**
- * For more details on how to configure Wrangler, refer to:
- * https://developers.cloudflare.com/workers/wrangler/configuration/
- */
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "aula-virtual-mcp",
@@ -28,10 +24,8 @@
 	 * Note: Use secrets to store sensitive data.
 	 * https://developers.cloudflare.com/workers/configuration/secrets/
 	 * 
-	 * Commands to set secrets:
-	 * npx wrangler secret put GITHUB_CLIENT_ID
-	 * npx wrangler secret put GITHUB_CLIENT_SECRET
-	 * npx wrangler secret put COOKIE_ENCRYPTION_KEY
+	 * Secretos (ver README, paso 8): GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET,
+	 * COOKIE_ENCRYPTION_KEY, MOODLE_TOKEN y TOTP_SECRET, con npx wrangler secret put <NOMBRE>.
 	 */
 	"durable_objects": {
 		"bindings": [

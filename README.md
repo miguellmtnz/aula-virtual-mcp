@@ -70,38 +70,64 @@ Al usarlo, el contenido del aula pasa por terceros. Valóralo antes de desplegar
 - La observabilidad de Workers y la subida de source maps están **desactivadas** por defecto. Los logs no incluyen tokens, cuerpos OAuth ni nombres de usuario.
 - Los avisos y foros contienen datos personales de terceros (profesorado y estudiantes). Por eso `avisos` no existe salvo que el despliegue ponga `PERMITIR_FOROS=1`, y aun así `REDACTAR_NOMBRES=1` oculta los autores, pero no los nombres que aparezcan dentro del texto.
 
+## Requisitos
+
+- Node.js 22 y `npm`.
+- Cuenta de Cloudflare con Workers (usa Workers, KV, Durable Objects con SQLite y, opcionalmente, Rate Limiting; comprueba que tu plan los incluye).
+- Cuenta de GitHub (para la OAuth App y el inicio de sesión).
+- Un plan de Claude que permita añadir **conectores personalizados** (MCP remoto).
+- Un Moodle con el servicio móvil (`moodle_mobile_app`) activado. En la UPCT lo está.
+- Una app de autenticación TOTP (Google Authenticator, Aegis, 1Password…).
+
 ## Puesta en marcha
 
-1. **Token de Moodle.** Con sesión iniciada en el aula, abre en el navegador (con las herramientas de red abiertas y el registro persistente activado):
-   `https://<tu-moodle>/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=<número-aleatorio>&urlscheme=moodlemobile`
-   La última redirección lleva `Location: moodlemobile://token=<base64>`. El base64 decodifica a `md5(wwwroot+passport):::token`; el segundo campo es `MOODLE_TOKEN`.
-2. **Dependencias y tipos:** `npm install` y `npm run cf-typegen` (genera `worker-configuration.d.ts`, que no se versiona).
-3. **KV:** `npx wrangler kv namespace create OAUTH_KV` y pon el `id` en `wrangler.jsonc`.
-4. **OAuth App de GitHub** con callback `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/callback`.
-5. **Configura** `MCP_RESOURCE`, `ALLOWED_GITHUB_LOGIN` y `ALLOWED_GITHUB_ID` (`gh api user --jq .id`) en `wrangler.jsonc`.
-6. **Clave TOTP** (base32, 160 bits), que también añades a tu app de autenticación:
+1. **Clona e instala:**
+   ```
+   git clone https://github.com/miguellmtnz/aula-virtual-mcp && cd aula-virtual-mcp
+   npm ci
+   npx wrangler login
+   ```
+2. **Averigua tu URL.** El Worker se publicará en `https://aula-virtual-mcp.<tu-subdominio>.workers.dev`. Tu subdominio aparece en el panel de Cloudflare (*Workers & Pages* → *Overview*, "Your subdomain"). Si cambias `name` en `wrangler.jsonc`, cambia también el principio de la URL.
+3. **KV:** `npx wrangler kv namespace create OAUTH_KV` y copia el `id` que devuelve en `kv_namespaces` de `wrangler.jsonc`.
+4. **OAuth App de GitHub** (*Settings* → *Developer settings* → *OAuth Apps* → *New OAuth App*): *Homepage URL* = tu URL; *Authorization callback URL* = `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/callback`. Genera un *client secret* y guarda ambos valores.
+5. **Configura `wrangler.jsonc`:** `MCP_RESOURCE` = `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/mcp`, `ALLOWED_GITHUB_LOGIN` = tu usuario y `ALLOWED_GITHUB_ID` = tu id numérico (`gh api user --jq .id`, o el campo `id` de `https://api.github.com/users/<tu-usuario>`). Si no es la UPCT, cambia `MOODLE_URL`.
+6. **Token de Moodle.** Con sesión iniciada en el aula, abre las herramientas de desarrollo del navegador (pestaña *Red*, con *Conservar registro* activado) y visita:
+   `https://<tu-moodle>/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=12345&urlscheme=moodlemobile`
+   El navegador intentará abrir `moodlemobile://token=<base64>` (en la cabecera `Location` de la última respuesta). Decodifícalo con `echo '<base64>' | base64 -d`: obtienes `firma:::token[:::…]`, y el **segundo campo** es `MOODLE_TOKEN`. Trátalo como una contraseña: da acceso completo a tu cuenta del aula.
+7. **Clave TOTP** (160 bits en base32):
    `python3 -c 'import base64,secrets;print(base64.b32encode(secrets.token_bytes(20)).decode())'`
-7. **Secretos** (`wrangler secret put` o `wrangler deploy --secrets-file`): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY` (64 hex aleatorios), `MOODLE_TOKEN`, `TOTP_SECRET`.
-8. **Despliega** y añade `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/mcp` como conector personalizado en claude.ai.
+   Añádela a tu app de autenticación como clave manual (tipo *basada en tiempo*, 6 dígitos, 30 s), o genera un QR con la URI `otpauth://totp/AulaVirtualMCP?secret=<CLAVE>&issuer=AulaVirtualMCP`.
+8. **Secretos** (cada comando pide el valor):
+   ```
+   npx wrangler secret put GITHUB_CLIENT_ID
+   npx wrangler secret put GITHUB_CLIENT_SECRET
+   npx wrangler secret put COOKIE_ENCRYPTION_KEY   # valor: openssl rand -hex 32
+   npx wrangler secret put MOODLE_TOKEN
+   npx wrangler secret put TOTP_SECRET
+   ```
+   (Alternativa: rellena una copia de `.dev.vars.example` fuera del repositorio y usa `npx wrangler deploy --secrets-file <archivo>`.)
+9. **Despliega:** `npm run type-check && npx wrangler deploy`. Comprueba que `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/mcp` responde **401** (es lo correcto sin token). Después, `npx wrangler logout`.
+10. **Añade el conector en claude.ai:** *Settings* → *Connectors* → *Add custom connector*, con la URL `https://aula-virtual-mcp.<tu-subdominio>.workers.dev/mcp`. Al conectar te redirige a GitHub: autoriza con la cuenta de `ALLOWED_GITHUB_LOGIN`. Pide a Claude, por ejemplo, «lista mis asignaturas».
 
-Si te roban el token, revócalo en el aula: Perfil → Preferencias → Claves de seguridad.
+### Uso de las entregas
+
+Claude prepara la entrega y te da un enlace `/confirmar/<id>`. Ábrelo, revisa tarea, archivos (con su SHA-256) y si es la entrega definitiva, y solo entonces escribe el código de tu app de autenticación **en esa página**. Nunca se lo des a Claude. Caduca a los 15 minutos.
+
+### Problemas frecuentes
+
+- **Solo aparece `reautorizar_conector` o no aparece ninguna herramienta:** el token OAuth es antiguo o de otra cuenta. Desconecta y vuelve a conectar el conector en claude.ai (renovar la sesión no basta).
+- **GitHub responde «Acceso denegado»:** el login o el id no coinciden con `ALLOWED_GITHUB_LOGIN` / `ALLOWED_GITHUB_ID`.
+- **Errores `invalidtoken` de Moodle:** el token caducó o se revocó. Genera otro (paso 6) y `npx wrangler secret put MOODLE_TOKEN`.
+- **Una función de Moodle devuelve un error de acceso:** tu Moodle no la permite en el servicio móvil; la herramienta lo indica en vez de fallar en silencio.
+- **Si te roban el token de Moodle:** revócalo en el aula (*Perfil* → *Preferencias* → *Claves de seguridad*) y genera otro.
 
 ## Configuración
 
 Variables (`wrangler.jsonc`): `MCP_RESOURCE`, `MOODLE_URL`, `ALLOWED_GITHUB_LOGIN`, `ALLOWED_GITHUB_ID`, `REDACTAR_NOMBRES` (por defecto `"1"`) y `PERMITIR_FOROS` (por defecto `"0"`: sin la herramienta `avisos`). Activar `PERMITIR_FOROS=1` es una decisión de quien despliega, bajo su responsabilidad.
 Secretos (ver `.dev.vars.example`): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY`, `MOODLE_TOKEN`, `TOTP_SECRET`.
-Bindings: KV `OAUTH_KV` (estado OAuth) y Durable Object `CONFIRMACIONES`.
+Bindings: KV `OAUTH_KV` (estado OAuth), Durable Object `CONFIRMACIONES` y, opcional, Rate Limiting `LIMITE_OAUTH`.
 
-## Despliegue
-
-```
-npx wrangler login
-npm run type-check
-npx wrangler deploy
-npx wrangler logout
-```
-
-Renovar el token de Moodle: `npx wrangler secret put MOODLE_TOKEN`.
+Para actualizar: `git pull`, `npm ci`, `npm test` y vuelve a desplegar (paso 9).
 
 ## Licencia
 
